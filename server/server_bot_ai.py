@@ -59,9 +59,13 @@ BASE_DEFENSE_RELEASE_SECONDS = 3.0
 MAX_BASE_CAPTURERS = 3
 CAPTURE_STAGING_RADIUS = 30.0
 MIN_ROUTE_CLASS_AFFINITY = 0.20
-RECENT_HIT_SECONDS = 6.0
+RECENT_HIT_SECONDS = 3.5
 RECENT_ATTACKER_SCORE_BONUS = 140.0
 DEFLECTION_MEMORY_SECONDS = 25.0
+SUPPORT_CONTACT_RADIUS = 220.0
+SUPPORT_CONTACT_LIMIT = 2
+MATERIAL_HIT_BASE_FRACTION = 0.32
+CROSSFIRE_WITHDRAW_RISK = 0.55
 # Target ranking weights.  A lower score wins, so a per-metre term prefers a
 # nearer enemy and a bonus is subtracted.  All four are product numbers for
 # this project; none of them is retail data.
@@ -82,7 +86,7 @@ NEAREST_TARGET_SCORE_PER_METRE = 0.12
 HUMAN_TARGET_SCORE_BONUS = 60.0
 # How much of the ranking the most nearly dead contact is worth.
 TARGET_HEALTH_SCORE_SPAN = 28.0
-LOW_HEALTH_BASE_FRACTION = 0.18
+LOW_HEALTH_BASE_FRACTION = 0.12
 CROSSFIRE_MIN_ANGLE = math.radians(55.0)
 CROSSFIRE_MAX_DISTANCE = 360.0
 TEAM_ORDER_COMMANDS = frozenset((
@@ -560,6 +564,7 @@ class BotPlanner(object):
         for bot_id, contact in assignments.items():
             bot = bot_by_id.get(bot_id)
             if (bot is None or contact.get("movement_lease") or
+                    contact.get("support_advance") or
                     not BotPlanner._weapon_ready(bot)):
                 continue
             key = (str(contact.get("target_kind") or ""),
@@ -748,6 +753,8 @@ class BotPlanner(object):
             assignments = self._prioritize_base_invaders(
                 team, team_bots, contacts[team], assignments,
                 defenders.get(team, {}), defense)
+            assignments = self._assign_nearby_support(
+                team_bots, contacts[team], assignments, protected_ids)
             for bot in team_bots:
                 commanded_focus = self._team_order_focus(
                     team_order_by_bot.get(bot["id"]), bot, contacts[team])
@@ -1596,7 +1603,7 @@ class BotPlanner(object):
         state = bot.get("state") if isinstance(bot.get("state"), dict) else {}
         max_health = max(1.0, _number(state.get("max_health"), 1.0))
         if (_number(hit.get("damage")) / max_health >=
-                LOW_HEALTH_BASE_FRACTION):
+                MATERIAL_HIT_BASE_FRACTION):
             return True
         if isinstance(threat, dict):
             shooters = threat.get("shootable_by_bot_ids") or ()
@@ -2480,6 +2487,50 @@ class BotPlanner(object):
         return _point(waypoints[max(0, index - 1)])
 
     @staticmethod
+    def _assign_nearby_support(bots, contacts, assignments, protected_ids=()):
+        """Pull at most two nearby idle mobile Bots toward an active fight."""
+        if not bots or not contacts:
+            return assignments
+        result = dict(assignments)
+        support_counts = {}
+        active_contacts = [
+            contact for contact in contacts
+            if (contact.get("visible") and
+                bool(contact.get("shootable_by_bot_ids")))
+        ]
+        if not active_contacts:
+            return result
+        candidates = []
+        for bot in bots:
+            if (bot["id"] in result or bot["id"] in protected_ids or
+                    str(bot.get("profile", {}).get("class_tag") or "") == "SPG" or
+                    not BotPlanner._weapon_can_recover(bot) or
+                    not BotPlanner._route_donor_eligible(bot)):
+                continue
+            bx = _number(bot["state"].get("x"))
+            bz = _number(bot["state"].get("z"))
+            for contact in active_contacts:
+                if bot["id"] in (contact.get("shootable_by_bot_ids") or ()):
+                    continue
+                distance = math.hypot(
+                    _number(contact.get("position", {}).get("x")) - bx,
+                    _number(contact.get("position", {}).get("z")) - bz)
+                if 25.0 < distance <= SUPPORT_CONTACT_RADIUS:
+                    key = (str(contact.get("target_kind") or ""),
+                           _integer(contact.get("id")))
+                    candidates.append((distance, bot["id"], key, contact))
+        for unused_dist, bot_id, key, contact in sorted(candidates):
+            if bot_id in result:
+                continue
+            if support_counts.get(key, 0) >= SUPPORT_CONTACT_LIMIT:
+                continue
+            support = dict(contact)
+            support["support_advance"] = True
+            result[bot_id] = support
+            support_counts[key] = support_counts.get(key, 0) + 1
+        return result
+
+    @staticmethod
     def _flank_shooters(contact, team_bots):
         shooter_ids = set(_integer(value) for value in
                           (contact.get("shootable_by_bot_ids") or ()))
@@ -2489,7 +2540,7 @@ class BotPlanner(object):
                 _integer(value) for value in assigned_ids)
         return [ally for ally in (team_bots or ())
                 if ally["id"] in shooter_ids and
-                BotPlanner._weapon_ready(ally)]
+                BotPlanner._weapon_can_recover(ally)]
 
     @staticmethod
     def _should_flank(bot, contact, team_bots):
@@ -2507,7 +2558,7 @@ class BotPlanner(object):
                 profile.get("roles"), dict) else {}
             initiative = BotPlanner._personality(ally["id"])["initiative"]
             flanker = _number(roles.get("flanker"))
-            if flanker < 0.68 or initiative <= 0.42:
+            if flanker < 0.55 or initiative <= 0.30:
                 continue
             candidates.append((flanker, initiative, -ally["id"], ally["id"]))
         if not candidates:
@@ -3049,7 +3100,7 @@ class BotPlanner(object):
         health_fraction = (_number(state.get("health"), 1.0) /
                            max(1.0, _number(state.get("max_health"), 1.0)))
         low_health = health_fraction <= (
-            LOW_HEALTH_BASE_FRACTION + personality["caution"] * 0.18)
+            LOW_HEALTH_BASE_FRACTION + personality["caution"] * 0.10)
         recent_hit = self._recent_hit(bot["id"], now)
         threat_contact = self._recent_threat_contact(bot, contacts, now)
         withdraw_after_hit = self._hit_requires_withdrawal(
@@ -3195,7 +3246,8 @@ class BotPlanner(object):
                 order, bot, profile, personality, contacts=contacts)
             return order
 
-        if (crossfire_risk is not None and crossfire_risk >= 0.35 and
+        if (crossfire_risk is not None and
+                crossfire_risk >= CROSSFIRE_WITHDRAW_RISK and
                 support_score < 0.70 and
                 self._capable(bot, bot_gunnery.CAPABILITY_CROSSFIRE,
                               focus.get("target_kind"), focus.get("id"))):
@@ -3215,6 +3267,20 @@ class BotPlanner(object):
             return order
 
         if not locally_shootable:
+            if focus.get("support_advance"):
+                self._engage_anchors.pop(bot["id"], None)
+                self._combat_states.pop(bot["id"], None)
+                self._retreat_states.pop(bot["id"], None)
+                self._cover_states.pop(bot["id"], None)
+                order["target_id"] = None
+                order.pop("target_kind", None)
+                order["aim_position"] = dict(focus["position"])
+                order["face_position"] = dict(focus["position"])
+                order["combat_mode"] = "advance_contact"
+                order["move_position"] = dict(focus["position"])
+                order["fire_allowed"] = False
+                order["throttle_override"] = 0.85
+                return order
             if focus.get("movement_lease"):
                 if (bot["id"] in self._cover_states and
                         self._apply_cover_order(
@@ -3255,15 +3321,27 @@ class BotPlanner(object):
             order["throttle_override"] = 0.78
             return order
         advance_score = (
-            personality["aggression"] * 0.85 +
-            personality["initiative"] * 0.30 +
-            support_score * (0.35 + personality["teamwork"] * 0.25) -
-            personality["caution"] * 0.55)
-        threshold = 0.24 if dominant == "brawler" else 0.34
+            personality["aggression"] * 0.95 +
+            personality["initiative"] * 0.40 +
+            support_score * (0.45 + personality["teamwork"] * 0.25) -
+            personality["caution"] * 0.35)
+        threshold = 0.12 if dominant == "brawler" else 0.22
         far_mode = ("advance_contact" if advance_score >= threshold
                     else "support_hold")
         range_mode = self._stable_range_mode(
             bot, focus, distance, far_limit, far_mode, fire_range, now)
+        class_tag = str(profile.get("class_tag") or "")
+        enemy_health_fraction = (
+            _number(focus.get("health"), 1.0) /
+            max(1.0, _number(focus.get("max_health"), 1.0)))
+        finish_push = bool(
+            not focus.get("movement_lease") and
+            enemy_health_fraction <= 0.35 and
+            health_fraction >= 0.50 and
+            distance > 35.0 and
+            (class_tag in ("heavyTank", "mediumTank", "lightTank") or
+             (class_tag == "AT-SPG" and
+              _number(profile.get("armor")) >= 120.0)))
         if (bot["id"] in self._cover_states and
               distance <= fire_range * 1.15 and
               self._apply_cover_order(
@@ -3298,6 +3376,13 @@ class BotPlanner(object):
               self._apply_cover_order(order, bot, focus, personality, now)):
             self._engage_anchors.pop(bot["id"], None)
             self._combat_states.pop(bot["id"], None)
+        elif finish_push:
+            self._engage_anchors.pop(bot["id"], None)
+            self._combat_states.pop(bot["id"], None)
+            self._cover_states.pop(bot["id"], None)
+            order["combat_mode"] = "advance_contact"
+            order["move_position"] = dict(focus["position"])
+            order["throttle_override"] = 0.85
         elif distance < close_limit and dominant != "brawler":
             # This must precede the general firing-envelope hold below because
             # close_limit is always inside that envelope. Keep firing while a

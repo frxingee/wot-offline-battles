@@ -255,7 +255,7 @@ class ServerBotTacticsTests(unittest.TestCase):
         self.assertEqual(3, first['target_id'])
 
         self.assertTrue(planner.report_damage(
-            11, 'player', 2, 240, 1.1))
+            11, 'player', 2, 350, 1.1))
         reaction = planner.build_orders(
             self.manifest, self.states, players, 1.1)['orders'][0]
 
@@ -289,7 +289,7 @@ class ServerBotTacticsTests(unittest.TestCase):
                 'escape_feasible': True,
             }],
         }], known_bots, known_targets, 1.0))
-        planner.report_damage(11, 'player', 2, 200, 1.1)
+        planner.report_damage(11, 'player', 2, 350, 1.1)
 
         approach = planner.build_orders(
             self.manifest, self.states, players, 1.1)['orders'][0]
@@ -299,17 +299,17 @@ class ServerBotTacticsTests(unittest.TestCase):
             self.manifest, self.states, players, 1.2)['orders'][0]
         self.assertEqual('cover_hold', holding['combat_mode'])
         still_holding = planner.build_orders(
-            self.manifest, self.states, players, 5.0)['orders'][0]
+            self.manifest, self.states, players, 3.0)['orders'][0]
         self.assertEqual('cover_hold', still_holding['combat_mode'])
         peeking = planner.build_orders(
-            self.manifest, self.states, players, 7.2)['orders'][0]
+            self.manifest, self.states, players, 5.2)['orders'][0]
         self.assertEqual('cover_peek', peeking['combat_mode'])
 
     def test_low_health_vehicle_retreats_without_waiting_for_a_hit(self):
         planner = BotPlanner()
         contacts = [_contact(2, 0, 150, [11])]
         players = self._report(planner, contacts)
-        self.states[0]['health'] = 200
+        self.states[0]['health'] = 120
 
         order = planner.build_orders(
             self.manifest, self.states, players, 1.0)['orders'][0]
@@ -322,7 +322,7 @@ class ServerBotTacticsTests(unittest.TestCase):
         planner = BotPlanner()
         contact = _contact(2, 0, 150, [11])
         players = self._report(planner, [contact])
-        self.states[0]['health'] = 200
+        self.states[0]['health'] = 120
 
         retreat = planner.build_orders(
             self.manifest, self.states, players, 1.0)['orders'][0]
@@ -666,8 +666,10 @@ class ServerBotTacticsTests(unittest.TestCase):
                       supported.build_orders(
                           manifest, states, players, 1.1)['orders'])
 
-        self.assertEqual('route', orders[11]['combat_mode'])
-        self.assertEqual(2, orders[11]['target_id'])
+        # Nearby idle Bot advances to help its engaged teammate instead of
+        # retreating or continuing past the fight on its old route.
+        self.assertEqual('advance_contact', orders[11]['combat_mode'])
+        self.assertIsNone(orders[11]['target_id'])
         self.assertFalse(orders[11]['fire_allowed'])
         self.assertEqual(2, orders[12]['target_id'])
         self.assertTrue(orders[12]['fire_allowed'])
@@ -1154,8 +1156,8 @@ class ServerBotTacticsTests(unittest.TestCase):
     def test_two_wide_enemy_lanes_trigger_crossfire_withdrawal(self):
         planner = BotPlanner()
         contacts = [
-            _contact(2, -130, 130, [11]),
-            _contact(3, 130, 130, [11]),
+            _contact(2, -180, 70, [11]),
+            _contact(3, 180, 70, [11]),
         ]
         for contact in contacts:
             contact['threatened_bot_ids'] = [11]
@@ -1166,7 +1168,7 @@ class ServerBotTacticsTests(unittest.TestCase):
 
         live_bot = planner._alive_bots(self.manifest, self.states)[0]
         self.assertGreaterEqual(planner._crossfire_risk(
-            live_bot, list(planner._contacts[1].values())), 0.35)
+            live_bot, list(planner._contacts[1].values())), 0.55)
         self.assertEqual('crossfire_withdraw', order['combat_mode'])
 
     def test_outgoing_firing_lanes_do_not_claim_incoming_crossfire(self):
@@ -1220,7 +1222,12 @@ class ServerBotTacticsTests(unittest.TestCase):
                               planner.build_orders(
                                   manifest, states, [player], 1.0)['orders'])
 
-                self.assertEqual('support_hold', orders[12]['combat_mode'])
+                self.assertIn(orders[12]['combat_mode'],
+                              ('advance_contact', 'support_hold'))
+                live_bots = planner._alive_bots(manifest, states)
+                self.assertEqual(0.0, planner._ally_support_score(
+                    live_bots[0], live_bots,
+                    planner._contacts[1][('human', 2)]))
 
     def test_focus_capacity_uses_selected_shell_damage_with_a_spare_shot(self):
         planner = BotPlanner()
@@ -1656,7 +1663,7 @@ class ServerBotTacticsTests(unittest.TestCase):
             [contact], solo.known_targets([cautious_state], [player]), 1.0))
         solo_order = solo.build_orders(
             [cautious], [cautious_state], [player], 1.0)['orders'][0]
-        self.assertEqual('support_hold', solo_order['combat_mode'])
+        self.assertEqual('advance_contact', solo_order['combat_mode'])
 
         ally = _bot(13, 1, 1, self.route, 'mediumTank', {'support': 1.0})
         ally_state = _state(13, 1, 5, 0)
@@ -1725,14 +1732,12 @@ class ServerBotTacticsTests(unittest.TestCase):
         inside = order_at(3.2, far_limit - 25.0)
         outside_band = order_at(4.3, far_limit + 0.5)
 
-        self.assertEqual('support_hold', outside['combat_mode'])
-        self.assertEqual('support_hold', inside_band['combat_mode'])
+        self.assertEqual('advance_contact', outside['combat_mode'])
+        self.assertEqual('advance_contact', inside_band['combat_mode'])
         self.assertEqual('engage', inside['combat_mode'])
         self.assertEqual('engage', outside_band['combat_mode'])
-        self.assertEqual(outside['move_position'], inside['move_position'])
-        self.assertEqual(outside['face_position'], inside['face_position'])
-        self.assertTrue(outside['stable_hull_face'])
         self.assertTrue(inside['stable_hull_face'])
+        self.assertTrue(outside_band['stable_hull_face'])
 
     def test_stationary_armored_turreted_vehicle_angles_without_moving(self):
         planner = BotPlanner()
@@ -1931,7 +1936,7 @@ class ServerBotCompetenceTests(unittest.TestCase):
 
     def _cover_ladder(self, planner, players):
         modes = []
-        for index, now in enumerate((1.1, 1.2, 5.0, 7.2)):
+        for index, now in enumerate((1.1, 1.2, 3.0, 5.2)):
             if index == 1:
                 self.states[0]['x'] = 12.0
             modes.append(planner.build_orders(
@@ -1944,7 +1949,7 @@ class ServerBotCompetenceTests(unittest.TestCase):
         known_targets = planner.known_targets(self.states, players)
         self.assertEqual(1, planner.report_affordances(
             [_cover_report(11, 2)], known_bots, known_targets, 1.0))
-        planner.report_damage(11, 'player', 2, 200, 1.1)
+        planner.report_damage(11, 'player', 2, 350, 1.1)
 
     def test_an_unrated_manifest_entry_keeps_full_competence(self):
         """A missing rating is a plumbing failure, not a weak Bot."""
@@ -3158,6 +3163,98 @@ class BotTacticsRoundTwoTests(unittest.TestCase):
             planner._route_assignments[bot['id']]['until'] > 0.0
         ]
         self.assertEqual(2, len(reassigned))
+
+
+class BotAggressionRoundThreeTests(unittest.TestCase):
+    def _route(self):
+        return {
+            'id': 'center',
+            'waypoints': [
+                {'x': 0.0, 'y': 0.0, 'z': 0.0},
+                {'x': 0.0, 'y': 0.0, 'z': 500.0},
+            ],
+        }
+
+    def test_twenty_percent_hit_keeps_fighting_while_thirty_five_withdraws(self):
+        planner = BotPlanner()
+        bot = _bot(11, 1, 0, self._route(), 'mediumTank', {'support': 1.0})
+        state = _weapon_state(_state(11, 1, 0, 0))
+        player = {'id': 2, 'team': 2, 'alive': True}
+        contact = _contact(2, 0, 150, [11], 'mediumTank')
+        planner.report_contacts(
+            [contact], planner.known_targets([state], [player]), 1.0)
+        planner.report_damage(11, 'player', 2, 200, 1.1)
+        order = planner.build_orders([bot], [state], [player], 1.1)['orders'][0]
+        self.assertNotEqual('under_fire_withdraw', order['combat_mode'])
+        self.assertTrue(order['fire_allowed'])
+
+        planner.report_damage(11, 'player', 2, 350, 1.2)
+        order = planner.build_orders([bot], [state], [player], 1.2)['orders'][0]
+        self.assertEqual('under_fire_withdraw', order['combat_mode'])
+
+    def test_healthy_tank_pushes_low_hp_enemy_on_open_ground(self):
+        planner = BotPlanner()
+        bot = _bot(11, 1, 0, self._route(), 'mediumTank', {'support': 1.0})
+        bot['profile'].update({'desired_range': 180.0, 'fire_range': 520.0})
+        state = _weapon_state(_state(11, 1, 0, 0))
+        state['health'] = 900
+        player = {'id': 2, 'team': 2, 'alive': True}
+        contact = _contact(2, 0, 120, [11], 'mediumTank')
+        contact.update({'health': 250, 'max_health': 1000})
+        planner.report_contacts(
+            [contact], planner.known_targets([state], [player]), 1.0)
+        order = planner.build_orders([bot], [state], [player], 1.0)['orders'][0]
+        self.assertEqual('advance_contact', order['combat_mode'])
+        self.assertGreaterEqual(order['throttle_override'], 0.80)
+        self.assertTrue(order['fire_allowed'])
+
+    def test_nearby_support_pulls_at_most_two_blind_allies(self):
+        route = self._route()
+        bots = [
+            _bot(11 + i, 1, i, route, 'mediumTank')
+            for i in range(5)
+        ]
+        for i, bot in enumerate(bots):
+            bot['state'] = dict(
+                _weapon_state(_state(bot['id'], 1, i * 10.0, 0.0)),
+                world_pose=True)
+        contact = {
+            'id': 2, 'target_kind': 'human', 'visible': True,
+            'position': {'x': 0.0, 'y': 0.0, 'z': 150.0},
+            'shootable_by_bot_ids': [11],
+        }
+        far_contact = {
+            'id': 3, 'target_kind': 'human', 'visible': True,
+            'position': {'x': 0.0, 'y': 0.0, 'z': 400.0},
+            'shootable_by_bot_ids': [11],
+        }
+        assigned = BotPlanner._assign_nearby_support(
+            bots, [contact, far_contact], {11: contact})
+        support_ids = [
+            bot_id for bot_id, item in assigned.items()
+            if item.get('support_advance')
+        ]
+        self.assertEqual(2, len(support_ids))
+        self.assertNotIn(11, support_ids)
+
+    def test_flank_counts_reloading_teammate_as_partner(self):
+        route = self._route()
+        flanker = _bot(11, 1, 0, route, 'mediumTank', {'flanker': 0.62})
+        flanker['state'] = _weapon_state(_state(11, 1, 0, 0))
+        partner = _bot(12, 1, 1, route, 'heavyTank', {'brawler': 0.9})
+        partner['state'] = _weapon_state(_state(12, 1, 10, 0))
+        partner['state'].update({
+            'reload_time': 8.0, 'ammo_reload_pending': True,
+        })
+        contact = {
+            'id': 2, 'target_kind': 'human', 'visible': True,
+            'position': {'x': 0.0, 'y': 0.0, 'z': 180.0},
+            'shootable_by_bot_ids': [11, 12],
+            'assigned_shooter_ids': [11, 12],
+            'flank_suppressor_bot_ids': [12],
+        }
+        self.assertTrue(BotPlanner._should_flank(
+            flanker, contact, [flanker, partner]))
 
 
 if __name__ == '__main__':
