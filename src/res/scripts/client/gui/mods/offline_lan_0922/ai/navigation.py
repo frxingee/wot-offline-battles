@@ -59,7 +59,7 @@ STATIC_HULL_EDGE_PENALTY = 240.0
 # Track progress towards the navigator's stable local target and, after a long
 # grace, make only this bot avoid the unproductive edge for one replan.
 MACRO_PROGRESS_METRES = 0.20
-MACRO_STALL_SECONDS = 12.0
+MACRO_STALL_SECONDS = 7.0
 MACRO_TARGET_CHANGE_METRES = 2.0
 MACRO_EDGE_TTL = 4.0
 MACRO_EDGE_PENALTY = 240.0

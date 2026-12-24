@@ -360,8 +360,15 @@ class ServerBotTacticsTests(unittest.TestCase):
 
         self.assertEqual(1, planner.report_contacts(
             [pending], planner.known_targets(self.states, players), 3.1))
-        expired = planner.build_orders(
+        pursuing = planner.build_orders(
             self.manifest, self.states, players, 3.1)['orders'][0]
+        self.assertEqual(2, pursuing['target_id'])
+        self.assertFalse(pursuing['fire_allowed'])
+
+        self.assertEqual(1, planner.report_contacts(
+            [pending], planner.known_targets(self.states, players), 6.1))
+        expired = planner.build_orders(
+            self.manifest, self.states, players, 6.1)['orders'][0]
         self.assertIsNone(expired['target_id'])
         self.assertEqual('route', expired['combat_mode'])
 
@@ -1803,7 +1810,8 @@ class ServerBotTacticsTests(unittest.TestCase):
         for unused in range(BOT_PLANNER_INTERVAL_TICKS + 1):
             state.tick_once(1.0 / TICK_HZ)
 
-        self.assertEqual([1, 31], planner.build_ticks)
+        self.assertEqual(
+            [1, 1 + BOT_PLANNER_INTERVAL_TICKS], planner.build_ticks)
         self.assertEqual(BOT_PLANNER_INTERVAL_TICKS + 1, state.tick)
         self.assertEqual(
             list(range(1, BOT_PLANNER_INTERVAL_TICKS + 2)),
@@ -3087,6 +3095,69 @@ class BotCombatRoundOneTests(unittest.TestCase):
         battle._apply_projectile_effect(record, proposal)
         entry = battle.bot_planner._deflections.get((11, ('human', 2)))
         self.assertEqual(1, entry[0]['count'])
+
+
+class BotTacticsRoundTwoTests(unittest.TestCase):
+    def test_angled_face_point_turns_toward_secondary_visible_threat(self):
+        bot = {'id': 11, 'state': {'x': 0.0, 'y': 0.0, 'z': 0.0}}
+        personality = {'caution': 0.5}
+        target = {'x': 0.0, 'y': 0.0, 'z': 100.0}
+        left_flank = [{
+            'visible': True,
+            'position': {'x': -60.0, 'y': 0.0, 'z': 60.0},
+        }]
+        right_flank = [{
+            'visible': True,
+            'position': {'x': 60.0, 'y': 0.0, 'z': 60.0},
+        }]
+        left_point, left_deg = BotPlanner._angled_face_point(
+            bot, target, personality, contacts=left_flank)
+        right_point, right_deg = BotPlanner._angled_face_point(
+            bot, target, personality, contacts=right_flank)
+        self.assertGreater(left_deg, 0.0)
+        self.assertLess(left_point['x'], 0.0)
+        self.assertLess(right_deg, 0.0)
+        self.assertGreater(right_point['x'], 0.0)
+
+    def test_rebalance_routes_moves_two_donors_on_severe_deficit(self):
+        planner = BotPlanner()
+        west = {
+            'id': 'west',
+            'waypoints': [
+                {'x': -100.0, 'y': 0.0, 'z': 0.0},
+                {'x': -100.0, 'y': 0.0, 'z': 200.0},
+            ],
+        }
+        east = {
+            'id': 'east',
+            'waypoints': [
+                {'x': 100.0, 'y': 0.0, 'z': 0.0},
+                {'x': 100.0, 'y': 0.0, 'z': 200.0},
+            ],
+        }
+        bots = [
+            _bot(11 + i, 1, i, east if i < 4 else west, 'mediumTank')
+            for i in range(5)
+        ]
+        for bot in bots:
+            bot['state'] = dict(
+                _state(bot['id'], 1, 0, 0), world_pose=True)
+        contacts = [
+            {
+                'id': 20 + i,
+                'position': {'x': -100.0, 'y': 0.0, 'z': 120.0 + i * 5.0},
+                'health': 1000, 'max_health': 1000,
+            }
+            for i in range(3)
+        ]
+        planner._rebalance_routes(1, bots, contacts, 10.0)
+        reassigned = [
+            bot['id'] for bot in bots
+            if planner._route_assignments.get(bot['id'], {}).get(
+                'route', {}).get('id') == 'west' and
+            planner._route_assignments[bot['id']]['until'] > 0.0
+        ]
+        self.assertEqual(2, len(reassigned))
 
 
 if __name__ == '__main__':

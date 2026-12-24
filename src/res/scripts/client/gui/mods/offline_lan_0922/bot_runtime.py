@@ -45,7 +45,7 @@ except NameError:
     _STRING_TYPES = (str,)
 
 
-OBSERVATION_SECONDS = 0.40
+OBSERVATION_SECONDS = 0.20
 # The logical runtime keeps its mature 30 Hz default for engine-free callers.
 # Production hidden workers explicitly select the lower-cost 10 Hz control and
 # copied-hull cadence through BotRuntime's internal constructor seam. Native
@@ -10515,6 +10515,60 @@ class BotRuntime(object):
         self._decision_cache.pop(bot_id, None)
         return True
 
+    def _mark_yield_reposition(self, blocker_id, blocked_state, now):
+        """Ask a teammate blocking a wedged reverse to step aside briefly."""
+        try:
+            blocker_id = int(blocker_id)
+            blocked_id = int(blocked_state['id'])
+            team = int(blocked_state['team'])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return False
+        if (blocker_id <= 0 or blocker_id == blocked_id or
+                blocker_id in self._friendly_repositions):
+            return False
+        # Prevent two mutually wedged vehicles from ping-ponging each other.
+        blocked_marker = self._friendly_repositions.get(blocked_id)
+        if isinstance(blocked_marker, dict) and blocked_marker.get('yield_only'):
+            return False
+        blocker = self.states.get(blocker_id)
+        if (not isinstance(blocker, dict) or not blocker.get('alive') or
+                int(blocker.get('team', 0)) != team or
+                blocker.get('_drowning', False) or
+                blocker.get('_overturned', False)):
+            return False
+        b_pos = _position(blocker)
+        a_pos = _position(blocked_state)
+        dx = b_pos[0] - a_pos[0]
+        dz = b_pos[2] - a_pos[2]
+        dist = math.hypot(dx, dz)
+        if dist > 20.0:
+            return False
+        if dist <= 0.1:
+            yaw = _number(blocker.get('yaw'))
+            away_x, away_z = math.sin(yaw), math.cos(yaw)
+        else:
+            away_x, away_z = dx / dist, dz / dist
+        side = 1.0 if ((blocker_id + blocked_id) & 1) else -1.0
+        # Push mostly away from the blocked Bot with a slight lateral offset
+        # so narrow gateways clear along whichever lane probes free.
+        step_dist = 8.0
+        destination = (
+            b_pos[0] + (away_x * 0.7 - away_z * 0.7 * side) * step_dist,
+            b_pos[1],
+            b_pos[2] + (away_z * 0.7 + away_x * 0.7 * side) * step_dist,
+        )
+        self._friendly_repositions[blocker_id] = {
+            'target_id': None,
+            'target_kind': None,
+            'yield_only': True,
+            'destination': destination,
+            'shell_index': int(blocker.get('shell_index', 0)),
+            'fire_range': 0.0,
+            'deadline': _number(now) + min(2.0, FRIENDLY_REPOSITION_SECONDS),
+        }
+        self._decision_cache.pop(blocker_id, None)
+        return True
+
     def _friendly_reposition_order(self, state, targets, now):
         """Return an ordinary lane escape plus whether its lease expired."""
         bot_id = int(state['id'])
@@ -10524,15 +10578,27 @@ class BotRuntime(object):
         if _number(now) >= _number(marker.get('deadline')):
             self._clear_friendly_reposition(bot_id)
             return None, True
+        destination = marker['destination']
+        if _distance(_position(state), destination) <= \
+                ai_driver.WAYPOINT_ARRIVAL_RADIUS:
+            self._clear_friendly_reposition(bot_id)
+            return None, False
+        if marker.get('yield_only'):
+            return {
+                'target_id': None,
+                'aim_position': destination,
+                'face_position': destination,
+                'move_position': destination,
+                'fire_allowed': False,
+                'combat_mode': 'friendly_yield',
+                'throttle_override': 0.72,
+                'fire_range': 0.0,
+                'shell_index': marker['shell_index'],
+            }, False
         target = (targets or {}).get(marker['target_id'])
         if (not isinstance(target, dict) or
                 not bool(target.get('alive', True)) or
                 ('health' in target and _number(target.get('health')) <= 0.0)):
-            self._clear_friendly_reposition(bot_id)
-            return None, False
-        destination = marker['destination']
-        if _distance(_position(state), destination) <= \
-                ai_driver.WAYPOINT_ARRIVAL_RADIUS:
             self._clear_friendly_reposition(bot_id)
             return None, False
         target_position = _point(
@@ -11106,6 +11172,7 @@ class BotRuntime(object):
                 players, now, observation_entries, team_visibility,
                 visibility_tick)
         cover_jobs = []
+        cover_priorities = {}
         tick_poses = {}
         tick_suspension_states = {}
         tick_safe = {}
@@ -11376,6 +11443,10 @@ class BotRuntime(object):
                     DECISION_TIER_FACTOR[self._detail_tier(state)],
                     3, decision_cache is None)
                 raw_command = dict(command)
+                if (command.get('recovery_mode') == 'blocked' and
+                        command.get('reverse_blocked_by') is not None):
+                    self._mark_yield_reposition(
+                        command.get('reverse_blocked_by'), state, now)
             # Keep this decision until the next scheduled refresh. Friendly
             # following uses contact physics; crossing yields have a fixed
             # deadline and never renew LocalDriver's stuck timer.
@@ -12284,6 +12355,13 @@ class BotRuntime(object):
                 cover_jobs.append((state['id'], _copy_runtime_state(state),
                                    dict(target),
                                    command.get('move_position', position)))
+                if mode in ('under_fire_withdraw', 'low_health_retreat',
+                            'crossfire_withdraw'):
+                    cover_priorities[state['id']] = 0
+                elif mode in ('take_cover', 'cover_hold', 'cover_return'):
+                    cover_priorities[state['id']] = 1
+                else:
+                    cover_priorities[state['id']] = 2
             _clear_critical_parts_tick_cache(state)
             processed_bot_ids.add(int(state['id']))
         if diagnostic is not None:
@@ -12329,16 +12407,31 @@ class BotRuntime(object):
         if collect_cover_jobs:
             self._next_cover_refresh = now + COVER_REFRESH_SECONDS
         if collect_cover_jobs and cover_jobs:
-            cursor = self._cover_cursor % len(cover_jobs)
-            ordered = cover_jobs[cursor:] + cover_jobs[:cursor]
-            count = min(COVER_JOBS_PER_OBSERVATION, len(ordered))
-            self._cover_cursor = (cursor + count) % len(cover_jobs)
+            urgent_jobs = [
+                value for value in cover_jobs
+                if cover_priorities.get(value[0], 2) < 2]
+            normal_jobs = [
+                value for value in cover_jobs
+                if cover_priorities.get(value[0], 2) >= 2]
+            urgent_jobs.sort(
+                key=lambda value: (cover_priorities.get(value[0], 2),
+                                   value[0]))
+            normal_jobs.sort(key=lambda value: value[0])
+            chosen = urgent_jobs[:COVER_JOBS_PER_OBSERVATION]
+            remaining = COVER_JOBS_PER_OBSERVATION - len(chosen)
+            if remaining > 0 and normal_jobs:
+                cursor = self._cover_cursor % len(normal_jobs)
+                rotated = normal_jobs[cursor:] + normal_jobs[:cursor]
+                take = min(remaining, len(rotated))
+                chosen.extend(rotated[:take])
+                self._cover_cursor = (cursor + take) % len(normal_jobs)
+            count = len(chosen)
             ally_positions = dict((team, [
                 _position(value) for value in self.states.values()
                 if value.get('alive') and value.get('team') == team])
                 for team in (1, 2))
             window_start = now
-            for index, value in enumerate(ordered[:count]):
+            for index, value in enumerate(chosen):
                 bot_id, source, target, route = value
                 ready_at = window_start + (
                     COVER_JOB_WINDOW_SECONDS * float(index) /

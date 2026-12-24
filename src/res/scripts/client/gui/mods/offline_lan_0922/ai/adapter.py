@@ -187,6 +187,8 @@ class BotAdapter(object):
         if strategic.get('hull_angle_degrees') is not None:
             result['hull_angle_degrees'] = float(
                 strategic.get('hull_angle_degrees'))
+        if local.get('reverse_blocked_by') is not None:
+            result['reverse_blocked_by'] = local.get('reverse_blocked_by')
         difference = target_yaw - float(state.get('yaw', 0.0))
         while difference > math.pi:
             difference -= 2.0 * math.pi

@@ -37,6 +37,9 @@ COVER_PROGRESS_TIMEOUT_SECONDS = 8.0
 COVER_PROGRESS_EPSILON = 1.5
 COVER_CANDIDATE_RETRY_SECONDS = 12.0
 TARGET_LEASE_SECONDS = 2.0
+CONTACT_PURSUIT_SECONDS = 5.0
+CONTACT_PURSUIT_RANGE_MIN = 260.0
+CONTACT_PURSUIT_RANGE_MAX = 360.0
 TARGET_SWITCH_MARGIN = 3.0
 COMBAT_MODE_DWELL_SECONDS = 2.0
 COMBAT_RANGE_HYSTERESIS_FRACTION = 0.06
@@ -49,7 +52,7 @@ ROUTE_ARRIVAL_RADIUS = 13.0
 CLOSE_THREAT_DISTANCE = 50.0
 CLOSE_THREAT_SCORE_BONUS = 100.0
 CLOSE_THREAT_FOCUS_LIMIT = 4
-ROUTE_REBALANCE_SECONDS = 4.0
+ROUTE_REBALANCE_SECONDS = 3.0
 ROUTE_LEASE_SECONDS = 6.0
 MAX_BASE_DEFENDERS = 3
 BASE_DEFENSE_RELEASE_SECONDS = 3.0
@@ -1911,11 +1914,19 @@ class BotPlanner(object):
                 cover_state = self._cover_states.get(bot["id"])
                 cover_target = (cover_state.get("target")
                                 if isinstance(cover_state, dict) else None)
+                lease_until = _number(previous.get("until")) if isinstance(previous, dict) else 0.0
+                pursuit_until = (_number(previous.get("pursuit_until"), lease_until)
+                                 if isinstance(previous, dict) else 0.0)
                 if (isinstance(previous, dict) and
-                        (_number(now) < _number(previous.get("until")) or
+                        (_number(now) < max(lease_until, pursuit_until) or
                          cover_target == previous.get("target"))):
                     bx = _number(bot["state"].get("x"))
                     bz = _number(bot["state"].get("z"))
+                    desired = _number(bot.get("profile", {}).get("desired_range"), 180.0)
+                    pursuit_range = _clamp(
+                        desired * 1.8, CONTACT_PURSUIT_RANGE_MIN,
+                        CONTACT_PURSUIT_RANGE_MAX)
+                    hit = self._recent_hit(bot["id"], now)
                     for contact in contacts:
                         key = (contact.get("target_kind"), contact["id"])
                         if (key != previous.get("target") or
@@ -1924,7 +1935,14 @@ class BotPlanner(object):
                         distance = math.hypot(
                             contact["position"]["x"] - bx,
                             contact["position"]["z"] - bz)
-                        if distance <= self._engagement_range(bot, contact):
+                        within_base_lease = _number(now) < lease_until
+                        within_pursuit = (
+                            _number(now) < pursuit_until and
+                            (distance <= pursuit_range or
+                             (hit is not None and hit.get("attacker") == key)))
+                        if ((within_base_lease or within_pursuit or
+                             cover_target == key) and
+                                distance <= self._engagement_range(bot, contact)):
                             leased_contact = dict(contact)
                             leased_contact["movement_lease"] = True
                             break
@@ -1995,6 +2013,7 @@ class BotPlanner(object):
             assigned[bot["id"]] = contact
             if lease_expired:
                 previous["until"] = _number(now) + TARGET_LEASE_SECONDS
+            previous["pursuit_until"] = _number(now) + CONTACT_PURSUIT_SECONDS
         for (unused_sort_key, bot, contact, distance) in sorted(
                 (candidate[:4] for candidate in candidates
                  if candidate[4]), key=lambda value: value[0]):
@@ -2013,6 +2032,7 @@ class BotPlanner(object):
             self._target_assignments[bot["id"]] = {
                 "target": key,
                 "until": _number(now) + TARGET_LEASE_SECONDS,
+                "pursuit_until": _number(now) + CONTACT_PURSUIT_SECONDS,
             }
         # Reloading and repairable vehicles still need one tactical contact
         # for spacing, withdrawal and cover.  Add that movement-only lease
@@ -2259,7 +2279,8 @@ class BotPlanner(object):
                 counts[route_id] += 1
         target_route = max(sorted(catalog), key=lambda route_id:
                            pressure[route_id] - counts[route_id] * 0.45)
-        if pressure[target_route] - counts[target_route] * 0.45 <= 0.0:
+        deficit = pressure[target_route] - counts[target_route] * 0.45
+        if deficit <= 0.0:
             return
         target_record = catalog[target_route]
         # Re-evaluation happens before a temporary assignment expires. Renew
@@ -2272,61 +2293,71 @@ class BotPlanner(object):
                     str(route.get("id") or "") == target_route and
                     _number(assignment.get("until")) > 0.0):
                 assignment["until"] = _number(now) + ROUTE_LEASE_SECONDS
-        if ("capacity" in target_record and
-                counts[target_route] >= max(
-                    1, _integer(target_record.get("capacity"), 1))):
+        capacity = (max(1, _integer(target_record.get("capacity"), 1))
+                    if "capacity" in target_record else None)
+        if capacity is not None and counts[target_route] >= capacity:
             return
-        candidates = []
-        for bot in bots:
-            if bot["id"] in protected_ids:
-                continue
-            if str(bot.get("profile", {}).get("class_tag") or "") == "SPG":
-                continue
-            # An immobilized tank may still hold a firing lane, so it remains
-            # in counts above. It cannot satisfy a movement reassignment.
-            if not self._route_donor_eligible(bot):
-                continue
-            assignment = self._route_assignments.get(bot["id"], {})
-            current = assignment.get("route") if isinstance(assignment, dict) else None
-            if not isinstance(current, dict):
-                current = bot.get("route") or {}
-            current_id = str(current.get("id") or "")
-            if current_id == target_route or counts.get(current_id, 0) <= 1:
-                continue
-            profile = bot.get("profile", {})
-            roles = profile.get("roles") or {}
-            class_weights = target_record.get("class_weights")
-            class_affinity = 0.5
-            if isinstance(class_weights, dict):
-                class_tag = str(profile.get("class_tag") or "")
-                if class_tag in class_weights:
-                    class_affinity = _clamp(
-                        _number(class_weights.get(class_tag)), 0.0, 1.0)
-                    if class_affinity < MIN_ROUTE_CLASS_AFFINITY:
-                        continue
-            route_roles = target_record.get("role_weights")
-            role_affinity = 0.0
-            if isinstance(route_roles, dict):
-                role_affinity = sum(
-                    _number(value) * _number(route_roles.get(name))
-                    for name, value in roles.items())
-            mobility = max(_number(roles.get("support")),
-                           _number(roles.get("flanker")),
-                           _number(roles.get("scout")))
-            personality = self._personality(bot["id"])
-            score = (mobility * 2.0 + personality["adaptability"] -
-                     _number(roles.get("brawler")) * 0.65 -
-                     pressure.get(current_id, 0.0) * 0.7 +
-                     class_affinity * 1.8 + role_affinity * 1.2)
-            candidates.append((score, -bot["id"], bot))
-        if not candidates:
-            return
-        donor = max(candidates)[2]
-        self._route_assignments[donor["id"]] = {
-            "route": catalog[target_route],
-            "until": _number(now) + ROUTE_LEASE_SECONDS,
-        }
-        self._route_states.pop(donor["id"], None)
+        max_donors = 2 if deficit >= 2.0 else 1
+        moved = 0
+        while moved < max_donors:
+            if capacity is not None and counts[target_route] >= capacity:
+                break
+            candidates = []
+            for bot in bots:
+                if bot["id"] in protected_ids:
+                    continue
+                if str(bot.get("profile", {}).get("class_tag") or "") == "SPG":
+                    continue
+                # An immobilized tank may still hold a firing lane, so it
+                # remains in counts above. It cannot satisfy a movement
+                # reassignment.
+                if not self._route_donor_eligible(bot):
+                    continue
+                assignment = self._route_assignments.get(bot["id"], {})
+                current = assignment.get("route") if isinstance(assignment, dict) else None
+                if not isinstance(current, dict):
+                    current = bot.get("route") or {}
+                current_id = str(current.get("id") or "")
+                if current_id == target_route or counts.get(current_id, 0) <= 1:
+                    continue
+                profile = bot.get("profile", {})
+                roles = profile.get("roles") or {}
+                class_weights = target_record.get("class_weights")
+                class_affinity = 0.5
+                if isinstance(class_weights, dict):
+                    class_tag = str(profile.get("class_tag") or "")
+                    if class_tag in class_weights:
+                        class_affinity = _clamp(
+                            _number(class_weights.get(class_tag)), 0.0, 1.0)
+                        if class_affinity < MIN_ROUTE_CLASS_AFFINITY:
+                            continue
+                route_roles = target_record.get("role_weights")
+                role_affinity = 0.0
+                if isinstance(route_roles, dict):
+                    role_affinity = sum(
+                        _number(value) * _number(route_roles.get(name))
+                        for name, value in roles.items())
+                mobility = max(_number(roles.get("support")),
+                               _number(roles.get("flanker")),
+                               _number(roles.get("scout")))
+                personality = self._personality(bot["id"])
+                score = (mobility * 2.0 + personality["adaptability"] -
+                         _number(roles.get("brawler")) * 0.65 -
+                         pressure.get(current_id, 0.0) * 0.7 +
+                         class_affinity * 1.8 + role_affinity * 1.2)
+                candidates.append((score, -bot["id"], current_id, bot))
+            if not candidates:
+                break
+            unused_score, unused_neg_id, donor_route, donor = max(candidates)
+            self._route_assignments[donor["id"]] = {
+                "route": catalog[target_route],
+                "until": _number(now) + ROUTE_LEASE_SECONDS,
+            }
+            self._route_states.pop(donor["id"], None)
+            if donor_route in counts:
+                counts[donor_route] = max(0, counts[donor_route] - 1)
+            counts[target_route] += 1
+            moved += 1
 
     def _route(self, bot, now, stop_before_objective=False):
         assignment = self._route_assignments.get(bot["id"])
@@ -2906,18 +2937,40 @@ class BotPlanner(object):
             order["shell_switch_urgent"] = True
 
     @staticmethod
-    def _angled_face_point(bot, target, personality):
-        """Return a 12-30 degree hull face point for a stationary turret."""
+    def _angled_face_point(bot, target, personality, contacts=None):
+        """Return a 12-30 degree hull face point angled toward threats."""
         bx = _number(bot["state"].get("x"))
         by = _number(bot["state"].get("y"))
         bz = _number(bot["state"].get("z"))
         dx = _number(target.get("x")) - bx
         dz = _number(target.get("z")) - bz
-        if math.hypot(dx, dz) <= 0.1:
+        primary_dist = math.hypot(dx, dz)
+        if primary_dist <= 0.1:
             return _point(target), 0.0
         degrees = 12.0 + personality["caution"] * 18.0
-        if bot["id"] % 2:
-            degrees = -degrees
+        side = None
+        if contacts:
+            best_dist = None
+            for contact in contacts:
+                if not contact.get("visible"):
+                    continue
+                pos = contact.get("position") or {}
+                sdx = _number(pos.get("x")) - bx
+                sdz = _number(pos.get("z")) - bz
+                dist = math.hypot(sdx, sdz)
+                if dist <= 1.0 or dist > 560.0:
+                    continue
+                if abs(sdx - dx) <= 1.0 and abs(sdz - dz) <= 1.0:
+                    continue
+                cross = dx * sdz - dz * sdx
+                if abs(cross) <= primary_dist * dist * 0.08:
+                    continue
+                if best_dist is None or dist < best_dist:
+                    best_dist = dist
+                    side = 1.0 if cross > 0.0 else -1.0
+        if side is None:
+            side = -1.0 if (bot["id"] % 2) else 1.0
+        degrees *= side
         radians = math.radians(degrees)
         cosine = math.cos(radians)
         sine = math.sin(radians)
@@ -2937,7 +2990,8 @@ class BotPlanner(object):
             (_number(profile.get("armor")) >= 60.0 or
              _number(roles.get("brawler")) >= 0.55))
 
-    def _apply_stationary_angling(self, order, bot, profile, personality):
+    def _apply_stationary_angling(self, order, bot, profile, personality,
+                                  contacts=None):
         # Adjacent stationary combat modes share one target-relative anchor.
         # Without this, support_hold and engage use different hull policies
         # and a one-metre range wobble turns into visible left/right pivots.
@@ -2956,7 +3010,8 @@ class BotPlanner(object):
                 anchor.get("target") != target_key or
                 not isinstance(anchor.get("face_position"), dict)):
             point, degrees = self._angled_face_point(
-                bot, order.get("aim_position") or {}, personality)
+                bot, order.get("aim_position") or {}, personality,
+                contacts=contacts)
             anchor = {
                 "target": target_key,
                 "position": _point(bot["state"]),
@@ -3116,7 +3171,7 @@ class BotPlanner(object):
                 order, bot, retreat_point, focus["position"], now,
                 "low_health_retreat", "low_health_defend")
             self._apply_stationary_angling(
-                order, bot, profile, personality)
+                order, bot, profile, personality, contacts=contacts)
             return order
 
         if withdraw_after_hit:
@@ -3137,7 +3192,7 @@ class BotPlanner(object):
                 order, bot, retreat_point, cover_focus["position"], now,
                 "under_fire_withdraw", "under_fire_hold")
             self._apply_stationary_angling(
-                order, bot, profile, personality)
+                order, bot, profile, personality, contacts=contacts)
             return order
 
         if (crossfire_risk is not None and crossfire_risk >= 0.35 and
@@ -3156,7 +3211,7 @@ class BotPlanner(object):
                 order, bot, retreat_point, focus["position"], now,
                 "crossfire_withdraw", "crossfire_hold")
             self._apply_stationary_angling(
-                order, bot, profile, personality)
+                order, bot, profile, personality, contacts=contacts)
             return order
 
         if not locally_shootable:
@@ -3286,7 +3341,7 @@ class BotPlanner(object):
             # traffic queue.
             order["throttle_override"] = 0.0
         self._apply_stationary_angling(
-            order, bot, profile, personality)
+            order, bot, profile, personality, contacts=contacts)
         return order
 
     @staticmethod

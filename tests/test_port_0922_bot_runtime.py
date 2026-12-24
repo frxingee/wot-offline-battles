@@ -2014,7 +2014,7 @@ class BotRuntimeTests(unittest.TestCase):
                 observation_times.append(now)
 
         self.assertEqual(60, publications)
-        self.assertEqual(5, len(observation_times))
+        self.assertEqual(10, len(observation_times))
         self.assertGreaterEqual(
             observation_times[1] - observation_times[0],
             self.module.OBSERVATION_SECONDS - 1.0e-6)
@@ -20412,3 +20412,89 @@ class BotOwnStationaryVisionTests(unittest.TestCase):
 
         self.assertEqual(
             300.0, self.runtime._source_view_range(self._state(0.0), 100.0))
+
+
+class BotRoundTwoTacticsRuntimeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.module = _load()
+        from effective_params_fixture import bot_default_crew_factors
+        cls._attribute_factors = cls.module.loadout.attribute_factors
+        cls.module.loadout.attribute_factors = bot_default_crew_factors
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.module.loadout.attribute_factors = cls._attribute_factors
+
+    def test_yield_reposition_moves_blocker_without_ping_pong(self):
+        runtime = self.module.BotRuntime(1)
+        blocked = {
+            'id': 11, 'team': 1, 'alive': True,
+            'x': 0.0, 'y': 0.0, 'z': 0.0, 'yaw': 0.0, 'shell_index': 0,
+        }
+        blocker = {
+            'id': 12, 'team': 1, 'alive': True,
+            'x': 0.0, 'y': 0.0, 'z': -6.0, 'yaw': 0.0, 'shell_index': 0,
+        }
+        runtime.states = {11: blocked, 12: blocker}
+        self.assertTrue(runtime._mark_yield_reposition(12, blocked, 10.0))
+        self.assertFalse(runtime._mark_yield_reposition(11, blocker, 10.1))
+        order, expired = runtime._friendly_reposition_order(blocker, {}, 10.1)
+        self.assertFalse(expired)
+        self.assertEqual('friendly_yield', order['combat_mode'])
+        self.assertFalse(order['fire_allowed'])
+        self.assertIsNone(order['target_id'])
+
+    def test_urgent_cover_jobs_preempt_normal_round_robin(self):
+        target_id = self.module.HUMAN_TARGET_ID_BASE + 1
+        base_command = {
+            'target_yaw': 0.0, 'throttle': 0.0, 'turn': 0.0,
+            'shell_index': 0, 'fire_allowed': True,
+            'target_id': target_id,
+            'fire_range': 500.0, 'combat_mode': 'engage',
+            'aim_position': (0.0, 1.0, 0.0),
+            'face_position': (0.0, 1.0, 0.0),
+            'move_position': (0.0, 0.0, 0.0),
+            'recovery_mode': 'arrived', 'movement_intent': False,
+        }
+
+        class _ModeAdapter(_FixedAdapter):
+            def decide(self, state, clear):
+                cmd = super().decide(state, clear)
+                if state['id'] == 15:
+                    cmd['combat_mode'] = 'under_fire_withdraw'
+                return cmd
+
+        roster = [
+            {'id': 11 + index, 'team': 2, 'slot': index,
+             'name': 'Prio-%d' % index}
+            for index in range(5)
+        ]
+        player = _admit_player({
+            'id': 1, 'team': 1, 'alive': True,
+            'x': 0.0, 'y': 0.0, 'z': 0.0,
+            'health': 1000, 'max_health': 1000,
+        })
+        probed = []
+        runtime = self.module.BotRuntime(
+            1,
+            descriptor_resolver=lambda unused: _combat_descriptor(),
+            adapter_factory=lambda *unused, **kwargs: _ModeAdapter(
+                base_command),
+            direction_probe=lambda *unused: {'clear': True, 'slope': 0.0},
+            visibility_probe=lambda *unused: True,
+            firing_lane_probe=lambda *unused: True,
+            ground_probe=lambda *unused: 0.0,
+            physics_ground_probe=lambda *unused: 0.0,
+            spawn_resolver=_spawn_resolver,
+            cover_probe=lambda src, *unused: probed.append(src['id']) or (),
+            baked_graph=_graph())
+        runtime.battle_start({
+            'round_id': 1, 'bot_authority_id': 1, 'phase': 'battle',
+            'map': '01_karelia', 'map_name': '01_karelia', 'bots': roster,
+            'bot_skill_mode': 'brutal',
+        })
+        for frame in range(16):
+            runtime.update(0.1, 1.0 + frame * 0.1, players=[player])
+        self.assertGreaterEqual(len(probed), 3)
+        self.assertEqual(15, probed[0])
