@@ -313,6 +313,13 @@ class RatingSpectrumTests(unittest.TestCase):
         levels = [row['crew_level'] for row in rows]
         self.assertEqual(sorted(levels), levels)
 
+    def test_patience_exceeds_reaction_across_the_entire_spectrum(self):
+        for index in range(101):
+            params = gunnery.rating_parameters(index / 100.0)
+            self.assertGreater(
+                params['patience_seconds'], params['reaction_seconds'],
+                index)
+
     def test_a_crew_level_is_never_one_this_project_has_not_seen(self):
         """An unproven level silently degrades to a full default crew."""
         for index in range(101):

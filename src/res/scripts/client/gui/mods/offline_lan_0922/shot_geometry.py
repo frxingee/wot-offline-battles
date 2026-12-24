@@ -216,7 +216,9 @@ def vehicle_aim_samples(descriptor):
         centre = tuple((lower[axis] + upper[axis]) * 0.5
                        for axis in range(3))
         centres.append((name, mount, centre, static_yaw))
-        for axis, sign in ((0, -1.0), (0, 1.0), (1, 1.0)):
+        # Append lower edge last so callers slicing centres and hull sides
+        # (ai.tactical_geometry.body_samples) retain the exact same order.
+        for axis, sign in ((0, -1.0), (0, 1.0), (1, 1.0), (1, -1.0)):
             point = list(centre)
             point[axis] += (upper[axis] - lower[axis]) * 0.25 * sign
             edges.append((name, mount, tuple(point), static_yaw))

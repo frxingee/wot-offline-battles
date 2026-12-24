@@ -6180,21 +6180,36 @@ class BattleState:
                         "bot planned shell changed outside reload")
         elif not previous_pending:
             if pending:
-                raise ValueError("bot reload started without a shot")
-            if loaded != previous_loaded:
-                raise ValueError("bot loaded shell changed outside reload")
-            if clip_size > 1 and clip != previous_clip:
-                raise ValueError("bot clip changed outside reload")
-            if next_shell != previous_next:
-                planned_is_usable = (
-                    (sum(expected) == 0 and next_shell == 0) or
-                    (0 <= next_shell < len(expected) and
-                     expected[next_shell] > 0))
-                initial_reload_completed = (
-                    previous_reload_time > 0.0 and reload_time == 0.0)
-                if not initial_reload_completed or not planned_is_usable:
-                    raise ValueError(
-                        "bot planned shell changed outside reload")
+                # A ready Bot may voluntarily start a full reload to swap
+                # ammunition types without firing a wasted round. Inventory
+                # stays strictly conserved and the target round is locked as
+                # ``next_shell_index`` until that reload completes.
+                switch_valid = (
+                    not bool(current.get("burst_active", False)) and
+                    not bool((previous or {}).get("burst_active", False)) and
+                    loaded == previous_loaded and
+                    0 <= next_shell < len(expected) and
+                    expected[next_shell] > 0 and
+                    next_shell != previous_loaded and
+                    (clip_size == 1 or clip == 0) and
+                    reload_time > 0.0)
+                if not switch_valid:
+                    raise ValueError("bot reload started without a shot")
+            else:
+                if loaded != previous_loaded:
+                    raise ValueError("bot loaded shell changed outside reload")
+                if clip_size > 1 and clip != previous_clip:
+                    raise ValueError("bot clip changed outside reload")
+                if next_shell != previous_next:
+                    planned_is_usable = (
+                        (sum(expected) == 0 and next_shell == 0) or
+                        (0 <= next_shell < len(expected) and
+                         expected[next_shell] > 0))
+                    initial_reload_completed = (
+                        previous_reload_time > 0.0 and reload_time == 0.0)
+                    if not initial_reload_completed or not planned_is_usable:
+                        raise ValueError(
+                            "bot planned shell changed outside reload")
         elif pending:
             if loaded != previous_loaded:
                 raise ValueError("bot loaded shell changed before reload")
@@ -8925,9 +8940,19 @@ class BattleState:
                 victim_row["best_deflection_streak"] = max(
                     victim_row["best_deflection_streak"],
                     victim_row["deflection_streak"])
+                if shooter[0] == "bot":
+                    self.bot_planner.report_deflection(
+                        shooter[1], victim[0], victim[1],
+                        record["shell_index"], self._monotonic(),
+                        penetrated=False)
             elif applied > 0:
                 # A shell that got through ends the run of bounces.
                 victim_row["deflection_streak"] = 0
+                if shooter[0] == "bot":
+                    self.bot_planner.report_deflection(
+                        shooter[1], victim[0], victim[1],
+                        record["shell_index"], self._monotonic(),
+                        penetrated=True)
         if was_alive and not alive:
             if target_kind == "player":
                 target.death_attacker_kind = record["shooter_kind"]

@@ -58,6 +58,7 @@ CAPTURE_STAGING_RADIUS = 30.0
 MIN_ROUTE_CLASS_AFFINITY = 0.20
 RECENT_HIT_SECONDS = 6.0
 RECENT_ATTACKER_SCORE_BONUS = 140.0
+DEFLECTION_MEMORY_SECONDS = 25.0
 # Target ranking weights.  A lower score wins, so a per-metre term prefers a
 # nearer enemy and a bonus is subtracted.  All four are product numbers for
 # this project; none of them is retail data.
@@ -208,6 +209,7 @@ class BotPlanner(object):
         self._base_capture = {1: {}, 2: {}}
         self._artillery_anchors = {}
         self._recent_hits = {}
+        self._deflections = {}
 
     def reset(self, round_id=None):
         """Start a clean round.
@@ -237,6 +239,7 @@ class BotPlanner(object):
         self._base_capture = {1: {}, 2: {}}
         self._artillery_anchors = {}
         self._recent_hits = {}
+        self._deflections = {}
 
     def _capable(self, bot, capability, *occasion):
         """Return whether one Bot does the tactically right thing this time.
@@ -273,6 +276,36 @@ class BotPlanner(object):
             "attacker": (kind, attacker_id),
             "reported_at": _number(now),
             "damage": damage,
+        }
+        return True
+
+    def report_deflection(self, shooter_bot_id, target_kind, target_id,
+                          shell_index, now, penetrated=False):
+        """Record a direct Bot hit outcome to drive reactive shell choice."""
+        shooter_bot_id = _integer(shooter_bot_id)
+        target_id = _integer(target_id)
+        shell_index = _integer(shell_index, -1)
+        kind = str(target_kind or "")
+        if kind == "player":
+            kind = "human"
+        if (shooter_bot_id <= 0 or target_id <= 0 or shell_index < 0 or
+                kind not in ("human", "bot")):
+            return False
+        key = (shooter_bot_id, (kind, target_id))
+        if penetrated:
+            record = self._deflections.get(key)
+            if isinstance(record, dict):
+                record.pop(shell_index, None)
+                if not record:
+                    self._deflections.pop(key, None)
+            return True
+        record = self._deflections.setdefault(key, {})
+        previous = record.get(shell_index)
+        count = (_integer(previous.get("count")) if isinstance(previous, dict)
+                 else 0)
+        record[shell_index] = {
+            "count": count + 1,
+            "last_at": _number(now),
         }
         return True
 
@@ -849,6 +882,20 @@ class BotPlanner(object):
                     _number(now) - _number(hit.get("reported_at")) >
                     RECENT_HIT_SECONDS):
                 del self._recent_hits[bot_id]
+        for key, record in list(self._deflections.items()):
+            bot_id, target_key = key
+            target = known_targets.get(target_key)
+            if (bot_id not in live_bots or target is None or
+                    not target.get("alive") or not isinstance(record, dict)):
+                del self._deflections[key]
+                continue
+            for shell_index, entry in list(record.items()):
+                if (not isinstance(entry, dict) or
+                        _number(now) - _number(entry.get("last_at")) >
+                        DEFLECTION_MEMORY_SECONDS):
+                    del record[shell_index]
+            if not record:
+                del self._deflections[key]
         for bot_id, report in list(self._affordances.items()):
             bot = live_bots.get(bot_id)
             target_key = report.get("target") if isinstance(report, dict) else None
@@ -1381,7 +1428,8 @@ class BotPlanner(object):
         return limit
 
     @staticmethod
-    def _selected_shell_damage(bot, contact):
+    def _selected_shell_damage(bot, contact, plans_shell=True,
+                               deflections=None):
         """Return nominal damage for the descriptor-backed selected round."""
         profile = bot.get("profile") if isinstance(
             bot.get("profile"), dict) else {}
@@ -1390,7 +1438,8 @@ class BotPlanner(object):
             return None
         state = bot.get("state") if isinstance(bot.get("state"), dict) else {}
         shell_index = BotPlanner._shell_index(
-            profile, contact, BotPlanner._personality(bot["id"]), state)
+            profile, contact, BotPlanner._personality(bot["id"]), state,
+            plans_shell=plans_shell, deflections=deflections)
         for shell in shells:
             if _integer(shell.get("index"), -1) != shell_index:
                 continue
@@ -1399,14 +1448,16 @@ class BotPlanner(object):
         return None
 
     @staticmethod
-    def _reserve_focus(reservations, key, bot, contact):
+    def _reserve_focus(reservations, key, bot, contact, plans_shell=True,
+                       deflections=None):
         reservation = reservations.setdefault(key, {
             "count": 0,
             "nominal_damage": 0.0,
             "smallest_shot": None,
             "unknown_damage": False,
         })
-        damage = BotPlanner._selected_shell_damage(bot, contact)
+        damage = BotPlanner._selected_shell_damage(
+            bot, contact, plans_shell=plans_shell, deflections=deflections)
         reservation["count"] += 1
         if damage is None:
             reservation["unknown_damage"] = True
@@ -1453,8 +1504,9 @@ class BotPlanner(object):
         mobility = max(_number(roles.get("scout")),
                        _number(roles.get("flanker")))
         if contact.get("visible"):
-            distance = max(340.0, min(560.0,
-                                     desired * 2.0 + mobility * 300.0))
+            profile_fire = min(560.0, _number(profile.get("fire_range"), 340.0))
+            distance = max(340.0, profile_fire,
+                             min(560.0, desired * 2.0 + mobility * 300.0))
         else:
             distance = max(240.0, min(420.0,
                                      desired * 1.5 + mobility * 210.0))
@@ -1935,7 +1987,11 @@ class BotPlanner(object):
             if self._focus_saturated(
                     reservations, key, contact, previous_candidate[3]):
                 continue
-            self._reserve_focus(reservations, key, bot, contact)
+            self._reserve_focus(
+                reservations, key, bot, contact,
+                plans_shell=self._capable(
+                    bot, bot_gunnery.CAPABILITY_SHELL_CHOICE, key[0], key[1]),
+                deflections=self._deflections.get((bot["id"], key)))
             assigned[bot["id"]] = contact
             if lease_expired:
                 previous["until"] = _number(now) + TARGET_LEASE_SECONDS
@@ -1948,7 +2004,11 @@ class BotPlanner(object):
             if self._focus_saturated(
                     reservations, key, contact, distance):
                 continue
-            self._reserve_focus(reservations, key, bot, contact)
+            self._reserve_focus(
+                reservations, key, bot, contact,
+                plans_shell=self._capable(
+                    bot, bot_gunnery.CAPABILITY_SHELL_CHOICE, key[0], key[1]),
+                deflections=self._deflections.get((bot["id"], key)))
             assigned[bot["id"]] = contact
             self._target_assignments[bot["id"]] = {
                 "target": key,
@@ -2465,7 +2525,7 @@ class BotPlanner(object):
 
     @staticmethod
     def _shell_index(profile, contact, personality, state=None,
-                     plans_shell=True):
+                     plans_shell=True, deflections=None):
         """Plan the next round: standard first, HE soft, premium hard.
 
         Descriptor order supplies the standard baseline. A later non-HE round
@@ -2538,6 +2598,24 @@ class BotPlanner(object):
             _number(shell.get("damage")),
             _number(shell.get("penetration")),
             -_integer(shell.get("index")))) if high_explosive else None
+        if isinstance(deflections, dict) and deflections:
+            def _bounces(shell):
+                if shell is None:
+                    return 0
+                entry = deflections.get(max(0, _integer(shell.get("index"))))
+                return (_integer(entry.get("count"))
+                        if isinstance(entry, dict) else 0)
+
+            normal_bounces = _bounces(normal)
+            gold_bounces = _bounces(gold)
+            if normal is not None and normal_bounces >= 1:
+                if gold is not None and gold_bounces < 2:
+                    return max(0, _integer(gold.get("index")))
+                if explosive is not None:
+                    return max(0, _integer(explosive.get("index")))
+            elif (normal is None and gold is not None and
+                  gold_bounces >= 2 and explosive is not None):
+                return max(0, _integer(explosive.get("index")))
         if armor <= 0.0:
             if normal is not None:
                 return max(0, _integer(normal.get("index")))
@@ -2808,11 +2886,24 @@ class BotPlanner(object):
             fire_allowed and BotPlanner._weapon_ready(bot))
         # One engagement is one shell decision. Re-rolling per tick would
         # leave a Bot swapping rounds in front of the same tank.
-        order["shell_index"] = BotPlanner._shell_index(
-            profile, contact, personality, bot.get("state"),
-            plans_shell=self._capable(
-                bot, bot_gunnery.CAPABILITY_SHELL_CHOICE,
-                contact.get("target_kind"), contact.get("id")))
+        target_key = (contact.get("target_kind"), contact.get("id"))
+        plans_shell = self._capable(
+            bot, bot_gunnery.CAPABILITY_SHELL_CHOICE,
+            target_key[0], target_key[1])
+        deflections = self._deflections.get((bot["id"], target_key))
+        state = bot.get("state") if isinstance(bot.get("state"), dict) else {}
+        selected_shell = BotPlanner._shell_index(
+            profile, contact, personality, state,
+            plans_shell=plans_shell, deflections=deflections)
+        order["shell_index"] = selected_shell
+        loaded_shell = _integer(state.get("shell_index"), -1)
+        loaded_entry = (deflections.get(loaded_shell)
+                        if isinstance(deflections, dict) else None)
+        loaded_bounces = (_integer(loaded_entry.get("count"))
+                          if isinstance(loaded_entry, dict) else 0)
+        if (plans_shell and loaded_bounces >= 1 and
+                loaded_shell >= 0 and selected_shell != loaded_shell):
+            order["shell_switch_urgent"] = True
 
     @staticmethod
     def _angled_face_point(bot, target, personality):

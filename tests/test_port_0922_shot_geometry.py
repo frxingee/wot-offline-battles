@@ -200,8 +200,12 @@ class ShotGeometryTest(unittest.TestCase):
         descriptor = _mode_descriptor(SIEGE_VEHICLES[0])
         descriptor.turret.hitTester = _Tester((0.0, 0.0, 0.0), (2.0, 2.0, 4.0))
         samples = shot_geometry.vehicle_aim_samples(descriptor)
-        self.assertEqual(8, len(samples))
+        self.assertEqual(10, len(samples))
         self.assertEqual(('hull', 'turret'), tuple(s[0] for s in samples[:2]))
+        hull_centre_y = samples[0][2][1]
+        self.assertTrue(any(
+            s[0] == 'hull' and s[2][1] < hull_centre_y
+            for s in samples[2:]))
         pose = {'position': (10.0, 20.0, 30.0), 'yaw': math.pi / 2.0,
                 'turret_yaw': -math.pi / 2.0}
         self.assertVectorAlmostEqual(

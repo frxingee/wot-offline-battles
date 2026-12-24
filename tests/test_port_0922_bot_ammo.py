@@ -586,6 +586,44 @@ class BotAmmunitionTests(unittest.TestCase):
         pending = BattleState._sanitize_bot_state(raw, identity, None)
         self.assertTrue(pending['ammo_reload_pending'])
 
+    def test_voluntary_shell_switch_conserves_inventory_and_validates(self):
+        ammo = self.runtime_module._BotAmmoState(_descriptor(60), _profile())
+        self.assertEqual((0, 0, False), (
+            ammo.loaded, ammo.next, ammo.reload_pending))
+        self.assertFalse(ammo.start_reload_switch(0))
+        self.assertTrue(ammo.start_reload_switch(1))
+        self.assertEqual((0, 1, True), (
+            ammo.loaded, ammo.next, ammo.reload_pending))
+        self.assertEqual([30, 20, 10], ammo.remaining)
+        ammo.stage(1, True, True)
+        self.assertEqual((1, 1, False), (
+            ammo.loaded, ammo.next, ammo.reload_pending))
+
+        previous = {
+            'fire_seq': 0, 'shell_index': 0, 'next_shell_index': 0,
+            'ammo_remaining': [30, 20, 10],
+            'ammo_reload_pending': False,
+            'clip': 1, 'clip_size': 1,
+            'reload_time': 0.0, 'reload_duration': 1.0,
+        }
+        switching = dict(
+            previous, next_shell_index=1, ammo_reload_pending=True,
+            reload_time=1.0)
+        self.assertTrue(BattleState._validate_bot_ammo_transition(
+            previous, switching))
+        with self.assertRaisesRegex(ValueError, 'reload started without a shot'):
+            BattleState._validate_bot_ammo_transition(
+                previous, dict(switching, next_shell_index=0))
+        with self.assertRaisesRegex(ValueError, 'reload started without a shot'):
+            BattleState._validate_bot_ammo_transition(
+                previous, dict(switching, reload_time=0.0))
+        clip_prev = dict(previous, clip=3, clip_size=3)
+        with self.assertRaisesRegex(ValueError, 'reload started without a shot'):
+            BattleState._validate_bot_ammo_transition(
+                clip_prev, dict(switching, clip=3, clip_size=3))
+        self.assertTrue(BattleState._validate_bot_ammo_transition(
+            clip_prev, dict(switching, clip=0, clip_size=3)))
+
 
 if __name__ == '__main__':
     unittest.main()

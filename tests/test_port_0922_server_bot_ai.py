@@ -2973,5 +2973,121 @@ class ServerHumanRamNormalTests(unittest.TestCase):
             self.assertEqual('contact_normal_mismatch', reason)
 
 
+class BotCombatRoundOneTests(unittest.TestCase):
+    def _route(self):
+        return {
+            'id': 'center',
+            'waypoints': [
+                {'x': 0.0, 'y': 0.0, 'z': 0.0},
+                {'x': 0.0, 'y': 0.0, 'z': 500.0},
+            ],
+        }
+
+    def test_deflection_feedback_escalates_shells_and_resets_on_pen(self):
+        planner = BotPlanner()
+        bot = _bot(11, 1, 0, self._route(), 'heavyTank', {'brawler': 1.0})
+        bot['profile'].update({
+            'desired_range': 72.0,
+            'fire_range': 520.0,
+            'shells': [
+                {'index': 0, 'kind': 'ARMOR_PIERCING',
+                 'penetration': 180.0, 'damage': 300.0, 'speed': 900.0},
+                {'index': 1, 'kind': 'ARMOR_PIERCING_CR',
+                 'penetration': 240.0, 'damage': 300.0, 'speed': 1100.0},
+                {'index': 2, 'kind': 'HIGH_EXPLOSIVE',
+                 'penetration': 60.0, 'damage': 420.0, 'speed': 700.0},
+            ],
+        })
+        state = _state(11, 1, 0, 0)
+        state.update({
+            'shell_index': 0, 'ammo_remaining': [30, 20, 10],
+            'ammo_reload_pending': False,
+        })
+        player = {'id': 2, 'team': 2, 'alive': True}
+        contact = _contact(2, 0, 200, [11], 'heavyTank')
+        contact['armor'] = 100.0
+        planner.report_contacts(
+            [contact], planner.known_targets([state], [player]), 1.0)
+        order = planner.build_orders([bot], [state], [player], 1.0)['orders'][0]
+        self.assertEqual(0, order['shell_index'])
+        self.assertFalse(order.get('shell_switch_urgent', False))
+
+        planner.report_deflection(11, 'human', 2, 0, 1.5, penetrated=False)
+        order = planner.build_orders([bot], [state], [player], 2.0)['orders'][0]
+        self.assertEqual(1, order['shell_index'])
+        self.assertTrue(order.get('shell_switch_urgent'))
+
+        state['shell_index'] = 1
+        planner.report_deflection(11, 'human', 2, 1, 2.5, penetrated=False)
+        planner.report_deflection(11, 'human', 2, 1, 3.0, penetrated=False)
+        order = planner.build_orders([bot], [state], [player], 3.5)['orders'][0]
+        self.assertEqual(2, order['shell_index'])
+        self.assertTrue(order.get('shell_switch_urgent'))
+
+        planner.report_deflection(11, 'human', 2, 0, 4.0, penetrated=True)
+        state['shell_index'] = 0
+        order = planner.build_orders([bot], [state], [player], 4.5)['orders'][0]
+        self.assertEqual(0, order['shell_index'])
+        self.assertFalse(order.get('shell_switch_urgent', False))
+
+    def test_heavy_tank_engages_visible_target_up_to_raised_fire_range(self):
+        planner = BotPlanner()
+        bot = _bot(11, 1, 0, self._route(), 'heavyTank', {'brawler': 1.0})
+        bot['profile'].update({
+            'desired_range': 72.0,
+            'fire_range': 520.0,
+            'roles': {'brawler': 1.0, 'flanker': 0.0, 'scout': 0.0},
+        })
+        state = _state(11, 1, 0, 0)
+        player = {'id': 2, 'team': 2, 'alive': True}
+        contact = _contact(2, 0, 480, [11], 'mediumTank')
+        planner.report_contacts(
+            [contact], planner.known_targets([state], [player]), 1.0)
+        order = planner.build_orders([bot], [state], [player], 1.0)['orders'][0]
+        self.assertEqual(2, order['target_id'])
+        self.assertTrue(order['fire_allowed'])
+
+    def test_battle_state_reports_bot_deflection_to_planner(self):
+        battle = BattleState()
+        battle.bot_manifest = [{
+            'id': 11, 'team': 1, 'slot': 0, 'name': 'Bot',
+            'vehicle': 'ussr:R11_MS-1', 'max_health': 1000,
+            'profile': {
+                'class_tag': 'mediumTank', 'armor': 80.0,
+                'desired_range': 135.0, 'fire_range': 520.0,
+                'shells': [],
+            },
+        }]
+        battle.bot_states = {
+            11: {
+                'id': 11, 'team': 1, 'alive': True,
+                'health': 1000, 'max_health': 1000,
+            },
+        }
+        target = Player(2, object(), ('127.0.0.1', 2), team=2, slot=0)
+        target.alive = True
+        target.health = 1000
+        target.max_health = 1000
+        battle.players[2] = target
+        record = {
+            'projectile_id': '1:b:11:1', 'shooter_kind': 'bot',
+            'shooter_id': 11, 'team': 1, 'shot_seq': 1, 'shell_index': 0,
+            'origin': [0.0, 0.0, 0.0],
+        }
+        proposal = {
+            'target_kind': 'player', 'target_id': 2, 'target': target,
+            'target_alive': True, 'target_team': 2,
+            'critical': None, 'critical_accepted': False,
+            'splash': False, 'high_explosive': False,
+            'shot_result': 0, 'damage': 0, 'hull_damage': 0,
+            'potential_damage': 300,
+            'structural_armor_hit': True, 'stun_end_server_time_ms': 0,
+            'pose': [0.0, 0.0, 100.0],
+        }
+        battle._apply_projectile_effect(record, proposal)
+        entry = battle.bot_planner._deflections.get((11, ('human', 2)))
+        self.assertEqual(1, entry[0]['count'])
+
+
 if __name__ == '__main__':
     unittest.main()

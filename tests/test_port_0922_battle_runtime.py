@@ -12739,7 +12739,7 @@ class BattleRuntimeContractTests(unittest.TestCase):
         self.assertTrue(battle._bot_firing_lane(source, target))
         strong = battle._bot_aim_point(source, target)
 
-        self.assertEqual(2, len(scored))
+        self.assertEqual(4, len(scored))
         self.assertGreater(strong['aim_position'][1], 2.0)
         self.assertLess(weak['aim_position'][1], strong['aim_position'][1])
 
@@ -12787,9 +12787,9 @@ class BattleRuntimeContractTests(unittest.TestCase):
 
         runtime.bigworld.wg_collideSegment = collide
         self.assertFalse(battle._bot_firing_lane(source, target))
-        self.assertEqual(2, len(rays))
-        self.assertFalse(battle._bot_firing_lane(source, target))
         self.assertEqual(4, len(rays))
+        self.assertFalse(battle._bot_firing_lane(source, target))
+        self.assertEqual(8, len(rays))
         self.assertTrue(any(end.x != 0.0 for unused, end in rays))
         self.assertTrue(all(round(start.z, 1) == 0.0
                             for start, unused in rays))
@@ -12814,7 +12814,7 @@ class BattleRuntimeContractTests(unittest.TestCase):
         target['position'] = (0.0, 0.0, 8.0)
 
         self.assertFalse(battle._bot_firing_lane(source, target))
-        self.assertEqual(2, len(rays))
+        self.assertEqual(4, len(rays))
         self.assertTrue(all(start.z < end.z for start, end in rays))
 
         runtime.bigworld.wg_collideSegment = lambda *unused: None

@@ -174,11 +174,13 @@ _PARAMETERS = {
         'crew_level': 75,
         # Seconds of holding a firing solution on one target before the
         # trigger is available at all.
-        'reaction_seconds': 1.20,
+        'reaction_seconds': 1.10,
         # Seconds this tier is willing to spend laying the gun before it
         # opens fire anyway.  Bounded: a Bot that keeps moving never
         # converges, but this wait always expires, so it still shoots.
-        'patience_seconds': 0.60,
+        # Keep patience strictly above reaction so every tier actually gives
+        # its aiming circle a window to settle on the opening shot.
+        'patience_seconds': 1.25,
         # Multiple of the fully-aimed circle this tier accepts as "aimed".
         'converged_factor': 2.60,
         # Aim-point bias, as a multiple of the gun's own fully-aimed
@@ -190,23 +192,23 @@ _PARAMETERS = {
     },
     SKILL_REGULAR: {
         'crew_level': 90,
-        'reaction_seconds': 0.75,
-        'patience_seconds': 1.10,
+        'reaction_seconds': 0.70,
+        'patience_seconds': 1.50,
         'converged_factor': 1.80,
         'aim_bias_factor': 0.85,
         'lead_error': 0.22,
     },
     SKILL_VETERAN: {
         'crew_level': 100,
-        'reaction_seconds': 0.45,
-        'patience_seconds': 1.70,
+        'reaction_seconds': 0.40,
+        'patience_seconds': 1.90,
         'converged_factor': 1.35,
         'aim_bias_factor': 0.35,
         'lead_error': 0.09,
     },
     SKILL_ELITE: {
         'crew_level': 100,
-        'reaction_seconds': 0.25,
+        'reaction_seconds': 0.20,
         'patience_seconds': 2.40,
         'converged_factor': 1.12,
         'aim_bias_factor': 0.10,

@@ -601,10 +601,10 @@ def build_vehicle_profile(descriptor):
 		roles['sniper'] = max(0.0, roles['sniper'] - 0.08)
 
 	desired_ranges = {
-		'heavyTank': (72.0, 260.0),
-		'mediumTank': (135.0, 340.0),
-		'lightTank': (175.0, 320.0),
-		'AT-SPG': (255.0, 450.0),
+		'heavyTank': (72.0, 520.0),
+		'mediumTank': (135.0, 520.0),
+		'lightTank': (175.0, 520.0),
+		'AT-SPG': (255.0, 560.0),
 		# The client proves a real shell trajectory before an SPG is reported
 		# shootable.  These ranges therefore describe its battery role rather
 		# than the old temporary 120 m direct-fire fallback.
@@ -613,7 +613,7 @@ def build_vehicle_profile(descriptor):
 	desired_range, fire_range = desired_ranges[class_tag]
 	if armor >= 120.0 and class_tag == 'AT-SPG':
 		desired_range = 115.0
-		fire_range = 320.0
+		fire_range = 520.0
 
 	dominant = 'support'
 	dominant_score = -1.0

@@ -176,6 +176,8 @@ class BotAdapter(object):
             'combat_mode': strategic.get('combat_mode', 'route'),
             'fire_allowed': bool(strategic.get('fire_allowed', False)),
             'shell_index': int(strategic.get('shell_index', 0)),
+            'shell_switch_urgent': bool(
+                strategic.get('shell_switch_urgent', False)),
             'throttle': float(local['throttle']),
             'turn': turn,
             'target_yaw': target_yaw,

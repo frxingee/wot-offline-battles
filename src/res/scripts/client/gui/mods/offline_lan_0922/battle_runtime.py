@@ -21550,7 +21550,7 @@ class BattleRuntime(object):
             return None
 
     def _bot_firing_lane(self, source, target):
-        """Select a real exposed part with at most two static rays per job."""
+        """Select a real exposed part with at most four static rays per job."""
         profile = source.get('profile')
         profile = profile if isinstance(profile, dict) else {}
         if str(profile.get('class_tag') or '') == 'SPG':
@@ -21589,7 +21589,7 @@ class BattleRuntime(object):
             # Keep a still-clear part stable. On blockage, rotate through the
             # remaining bbox samples across the existing bounded lane jobs.
             visited = 0
-            while len(attempts) < 2 and visited < len(samples):
+            while len(attempts) < 4 and visited < len(samples):
                 index = entry['cursor'] % len(samples)
                 entry['cursor'] = (index + 1) % len(samples)
                 visited += 1

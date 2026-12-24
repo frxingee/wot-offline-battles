@@ -1388,6 +1388,11 @@ class _BotGunState(object):
         self.reload_kind = 'full'
         self.reload_duration = self.reload_full
 
+    def start_shell_switch_reload(self):
+        """Reset into a fresh full reload for a voluntary shell change."""
+        self.require_full_reload()
+        self.elapsed = 0.0
+
     def shell_index(self, requested):
         return max(0, min(int(_number(requested)), self.shell_count - 1))
 
@@ -1661,6 +1666,23 @@ class _BotAmmoState(object):
                 changed = True
             self.plan_pending = False
         return changed
+
+    def start_reload_switch(self, requested):
+        """Begin a voluntary full reload into a different available shell."""
+        if self.reload_pending:
+            return False
+        try:
+            requested = int(requested)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if (requested < 0 or requested >= self.shell_count or
+                requested == self.loaded or
+                self.remaining[requested] <= 0):
+            return False
+        self.next = requested
+        self.reload_pending = True
+        self.plan_pending = False
+        return True
 
     def can_fire(self, continuing_burst=False):
         return (0 <= self.loaded < self.shell_count and
@@ -9637,10 +9659,13 @@ class BotRuntime(object):
         state['aim_yaw'] = (
             world_angles[0] if world_angles is not None else
             _wrapped(state['yaw'] + current_relative))
+        yaw_tolerance = max(0.008, min(0.05, 0.75 / max(1.0, horizontal)))
+        pitch_tolerance = max(0.008, min(0.035, 0.50 / max(1.0, horizontal)))
         state['gun_aligned'] = bool(
             pitch_limits is not None and target is not None and
-            abs(_angle_delta(raw_relative, state['turret_yaw'])) <= 0.06 and
-            abs(raw_pitch - state['gun_pitch']) <= 0.04)
+            abs(_angle_delta(raw_relative, state['turret_yaw'])) <=
+                yaw_tolerance and
+            abs(raw_pitch - state['gun_pitch']) <= pitch_tolerance)
         return desired_yaw, horizontal
 
     @staticmethod
@@ -11464,9 +11489,43 @@ class BotRuntime(object):
                 gun_state.tick(step)
                 reload_kind = gun_state.complete_reload(
                     reload_factor, ammo_state.planned_rounds())
+                requested_shell = gun_state.shell_index(
+                    command.get('shell_index', 0))
                 ammo_state.stage(
-                    gun_state.shell_index(command.get('shell_index', 0)),
+                    requested_shell,
                     reload_kind is not None, reload_kind == 'full')
+                if (not ammo_state.reload_pending and
+                        gun_state.ready(reload_factor) and
+                        target is not None and
+                        command.get('fire_allowed') and
+                        requested_shell != ammo_state.loaded and
+                        0 <= requested_shell < ammo_state.shell_count and
+                        ammo_state.remaining[requested_shell] > 0):
+                    urgent_switch = bool(command.get('shell_switch_urgent'))
+                    current_cat = ammo_state.categories.get(
+                        ammo_state.loaded)
+                    requested_cat = ammo_state.categories.get(requested_shell)
+                    upgrade_mismatch = (
+                        (current_cat == 'standard' and
+                         requested_cat == 'premium') or
+                        (current_cat == 'he' and
+                         requested_cat in ('standard', 'premium')))
+                    target_dist = _distance(
+                        _position(state),
+                        _point(target.get('position'), _position(target)))
+                    # Avoid throwing away an autoloader clip unless a shot
+                    # already bounced, and keep whatever is loaded at
+                    # point-blank range unless switching urgently.
+                    if ((urgent_switch or
+                         (gun_state.clip_size == 1 and
+                          target_dist > 50.0 and upgrade_mismatch)) and
+                            ammo_state.start_reload_switch(requested_shell)):
+                        gun_state.start_shell_switch_reload()
+                        state['clip'] = gun_state.clip
+                        state['reload_time'] = gun_state.remaining(
+                            reload_factor)
+                        state['reload_duration'] = gun_state.duration(
+                            reload_factor)
             ammo_state.publish(state)
             is_spg = str(profile.get('class_tag') or '') == 'SPG'
             pending_intent = None
