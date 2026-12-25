@@ -18446,7 +18446,7 @@ class BotRuntimeTests(unittest.TestCase):
         self.assertIs(cached_target, runtime._decision_cache[11][5][12])
         self.assertEqual(cached_snapshot, cached_target)
 
-    def test_team_spot_does_not_pull_blocked_bot_off_route(self):
+    def test_team_spot_gives_blocked_bot_no_target_or_fire_permission(self):
         lane_calls = []
 
         def firing_lane(source, target):
@@ -18504,8 +18504,10 @@ class BotRuntimeTests(unittest.TestCase):
         orders = dict((order['id'], order) for order in
                       planner.build_orders(
                           manifest, bot_states, [enemy], 1.0)['orders'])
+        # A shared spot is not a lane: the blocked Bot gets no target and no
+        # fire permission. It may only close up beside the proved shooter.
         self.assertIsNone(orders[11]['target_id'])
-        self.assertEqual('route', orders[11]['combat_mode'])
+        self.assertEqual('support_join', orders[11]['combat_mode'])
         self.assertFalse(orders[11]['fire_allowed'])
         self.assertEqual(2, orders[12]['target_id'])
         self.assertEqual('human', orders[12]['target_kind'])
@@ -19601,7 +19603,8 @@ class BotRuntimeTests(unittest.TestCase):
             for order in orders:
                 if order['target_id'] is None:
                     self.assertFalse(order['fire_allowed'])
-                    self.assertEqual('route', order['combat_mode'])
+                    self.assertIn(order['combat_mode'],
+                                  ('route', 'support_join'))
                     continue
                 targeted += 1
                 contact = contact_by_target[

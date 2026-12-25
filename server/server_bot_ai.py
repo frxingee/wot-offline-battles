@@ -64,6 +64,43 @@ RECENT_ATTACKER_SCORE_BONUS = 140.0
 DEFLECTION_MEMORY_SECONDS = 25.0
 SUPPORT_CONTACT_RADIUS = 220.0
 SUPPORT_CONTACT_LIMIT = 2
+# A blind supporter joins the firing line beside an ally whose lane is already
+# proved, instead of driving onto the enemy's coordinates.
+SUPPORT_JOIN_OFFSET = 14.0
+SUPPORT_JOIN_ARRIVAL_RADIUS = 12.0
+SUPPORT_MIN_HEALTH_FRACTION = 0.45
+SUPPORT_MIN_LOCAL_EDGE = -0.34
+# Standing on the firing line without a lane of its own helps nobody. After
+# this long the supporter resumes its route and is not pulled back at once.
+SUPPORT_JOIN_PATIENCE_SECONDS = 4.0
+SUPPORT_JOIN_RETRY_SECONDS = 10.0
+# Tactical judgement inputs. All of these are product numbers for this
+# project; none of them is retail data.
+#
+# The battle picture is the scoreboard every player can read: who is still
+# alive on each side. It never reads an unspotted enemy's pose or health.
+# The local balance counts only team-known contacts around the current focus
+# against the allies standing with this Bot or already firing on that focus.
+LOCAL_BALANCE_RADIUS = 150.0
+MOMENTUM_ADVANCE_WEIGHT = 0.30
+LOCAL_EDGE_ADVANCE_WEIGHT = 0.35
+ADVANCE_THRESHOLD = 0.37
+BRAWLER_ADVANCE_THRESHOLD = 0.32
+# A gun that earns its damage at range holds its lane instead of trading it
+# for distance, unless the fight around it is clearly being won.
+STANDOFF_ROLE_ADVANCE_PENALTY = 0.25
+FINISH_PUSH_MIN_LOCAL_EDGE = -0.01
+# How far the battle picture moves the low-health retreat line: a losing team
+# preserves its remaining guns earlier, a winning one presses longer.
+LOW_HEALTH_LOSING_SHIFT = 0.10
+LOW_HEALTH_WINNING_SHIFT = 0.05
+# A slow-firing gun stops for the last part of its reload so the aiming circle
+# has settled when the round is ready, then moves again while it reloads.
+# The halt is bounded: a shot that never leaves must not park the tank.
+FIRE_HALT_MIN_RELOAD_SECONDS = 5.0
+FIRE_HALT_LEAD_SECONDS = 1.8
+FIRE_HALT_MAX_SECONDS = 4.0
+FIRE_HALT_COOLDOWN_SECONDS = 6.0
 MATERIAL_HIT_BASE_FRACTION = 0.32
 CROSSFIRE_WITHDRAW_RISK = 0.55
 # Target ranking weights.  A lower score wins, so a per-metre term prefers a
@@ -86,6 +123,15 @@ NEAREST_TARGET_SCORE_PER_METRE = 0.12
 HUMAN_TARGET_SCORE_BONUS = 60.0
 # How much of the ranking the most nearly dead contact is worth.
 TARGET_HEALTH_SCORE_SPAN = 28.0
+# A contact the selected round should finish outright is worth more than its
+# health fraction alone says, and one that has already shrugged off the round
+# this Bot would load next is worth less than another open lane.
+KILL_SHOT_SCORE_BONUS = 30.0
+KILL_SHOT_DAMAGE_FRACTION = 0.85
+BOUNCED_TARGET_SCORE_PENALTY = 35.0
+BOUNCED_TARGET_MIN_COUNT = 2
+# Positive incoming-lane evidence: this contact can shoot this Bot right now.
+THREATENING_TARGET_SCORE_BONUS = 18.0
 LOW_HEALTH_BASE_FRACTION = 0.12
 CROSSFIRE_MIN_ANGLE = math.radians(55.0)
 CROSSFIRE_MAX_DISTANCE = 360.0
@@ -217,6 +263,9 @@ class BotPlanner(object):
         self._artillery_anchors = {}
         self._recent_hits = {}
         self._deflections = {}
+        self._team_momentum = {1: 0.0, 2: 0.0}
+        self._fire_halts = {}
+        self._support_states = {}
 
     def reset(self, round_id=None):
         """Start a clean round.
@@ -247,6 +296,9 @@ class BotPlanner(object):
         self._artillery_anchors = {}
         self._recent_hits = {}
         self._deflections = {}
+        self._team_momentum = {1: 0.0, 2: 0.0}
+        self._fire_halts = {}
+        self._support_states = {}
 
     def _capable(self, bot, capability, *occasion):
         """Return whether one Bot does the tactically right thing this time.
@@ -739,6 +791,9 @@ class BotPlanner(object):
         capture_targets = dict((team, self._capture_target(defense, team))
                                for team in (1, 2))
         team_order_by_bot = self._team_orders_by_bot(team_orders, bots)
+        self._team_momentum = dict(
+            (team, self._battle_momentum(team, known_targets))
+            for team in (1, 2))
         orders = []
         for team in (1, 2):
             team_bots = sorted((bot for bot in bots if bot["team"] == team),
@@ -884,6 +939,10 @@ class BotPlanner(object):
         for bot_id in list(self._artillery_anchors):
             if bot_id not in live_bots:
                 del self._artillery_anchors[bot_id]
+        for states in (self._fire_halts, self._support_states):
+            for bot_id in list(states):
+                if bot_id not in live_bots:
+                    del states[bot_id]
         for bot_id, hit in list(self._recent_hits.items()):
             attacker = (known_targets.get(hit.get("attacker"))
                         if isinstance(hit, dict) else None)
@@ -1450,8 +1509,17 @@ class BotPlanner(object):
         shell_index = BotPlanner._shell_index(
             profile, contact, BotPlanner._personality(bot["id"]), state,
             plans_shell=plans_shell, deflections=deflections)
+        return BotPlanner._shell_damage(profile, shell_index)
+
+    @staticmethod
+    def _shell_damage(profile, shell_index):
+        """Return one descriptor round's nominal damage, or None."""
+        shells = profile.get("shells") if isinstance(profile, dict) else None
+        if not isinstance(shells, (list, tuple)):
+            return None
         for shell in shells:
-            if _integer(shell.get("index"), -1) != shell_index:
+            if (not isinstance(shell, dict) or
+                    _integer(shell.get("index"), -1) != shell_index):
                 continue
             damage = _number(shell.get("damage"), -1.0)
             return damage if damage > 0.0 else None
@@ -1692,6 +1760,188 @@ class BotPlanner(object):
                     math.radians(90.0), 0.0, 1.0))
         return round(best, 3)
 
+    @staticmethod
+    def _battle_momentum(team, known_targets):
+        """Return the scoreboard balance for one team in [-1, 1].
+
+        Only identities and their alive flags are read, which is what the
+        team panel shows every player. No unspotted pose or health is used.
+        """
+        own = 0
+        enemy = 0
+        for target in (known_targets or {}).values():
+            if not isinstance(target, dict) or not target.get("alive"):
+                continue
+            target_team = _integer(target.get("team"))
+            if target_team == team:
+                own += 1
+            elif target_team in (1, 2):
+                enemy += 1
+        top = max(own, enemy)
+        if top <= 0:
+            return 0.0
+        return round(_clamp((own - enemy) / float(top), -1.0, 1.0), 3)
+
+    @staticmethod
+    def _local_edge(bot, focus, contacts, team_bots):
+        """Return the fight around one focus as a balance in [-1, 1].
+
+        Allies are this Bot, the armed teammates standing with it, and any
+        teammate whose own lane on the focus is already proved. Enemies are
+        the team-known contacts grouped around the focus plus any contact
+        with positive incoming-lane evidence on this Bot. A remembered but
+        currently unseen contact counts for half.
+        """
+        state = bot.get("state") if isinstance(bot.get("state"), dict) else {}
+        bx = _number(state.get("x"))
+        bz = _number(state.get("z"))
+        focus_position = focus.get("position") or {}
+        fx = _number(focus_position.get("x"))
+        fz = _number(focus_position.get("z"))
+        focus_key = (str(focus.get("target_kind") or ""),
+                     _integer(focus.get("id")))
+        shooters = set(_integer(value) for value in
+                       (focus.get("shootable_by_bot_ids") or ()))
+
+        def weight(value):
+            return max(0.3, min(1.0, _number(value.get("health"), 1.0) /
+                                max(1.0, _number(
+                                    value.get("max_health"), 1.0))))
+
+        allies = weight(state)
+        for ally in team_bots or ():
+            if ally["id"] == bot["id"]:
+                continue
+            ally_state = ally.get("state") if isinstance(
+                ally.get("state"), dict) else {}
+            if not BotPlanner._weapon_can_recover(ally):
+                continue
+            proved = ally["id"] in shooters
+            is_artillery = str(ally.get("profile", {}).get(
+                "class_tag") or "") == "SPG"
+            near = math.hypot(
+                _number(ally_state.get("x")) - bx,
+                _number(ally_state.get("z")) - bz) <= LOCAL_BALANCE_RADIUS
+            if proved or (near and not is_artillery):
+                allies += weight(ally_state)
+        enemies = 0.0
+        focus_counted = False
+        for contact in contacts or ():
+            key = (str(contact.get("target_kind") or ""),
+                   _integer(contact.get("id")))
+            position = contact.get("position") or {}
+            grouped = math.hypot(
+                _number(position.get("x")) - fx,
+                _number(position.get("z")) - fz) <= LOCAL_BALANCE_RADIUS
+            threatens = bot["id"] in (
+                contact.get("threatened_bot_ids") or ())
+            if key == focus_key:
+                focus_counted = True
+            elif not grouped and not threatens:
+                continue
+            value = weight(contact)
+            if not contact.get("visible"):
+                value *= 0.5
+            enemies += value
+        if not focus_counted:
+            enemies += weight(focus)
+        top = max(allies, enemies)
+        if top <= 0.0:
+            return 0.0
+        return round(_clamp((allies - enemies) / top, -1.0, 1.0), 3)
+
+    @staticmethod
+    def _standoff_role(profile):
+        """Return whether this vehicle earns its damage by holding range."""
+        return bool(
+            str(profile.get("dominant_role") or "") == "sniper" and
+            _number(profile.get("armor")) < 120.0)
+
+    def _apply_fire_halt(self, order, bot, now, distance, fire_range):
+        """Stop a moving shooter for the end of its reload, with a bound.
+
+        The worker owns dispersion; a hull that keeps driving fires every
+        round after its first through a bloomed circle. Halting for the last
+        part of the reload, or while a magazine still holds rounds, lets the
+        round leave settled, and the tank moves again while it reloads.
+
+        The halt ends on the shot, and expires on its own when no shot
+        leaves: a lost lane, a blocked barrel or a teammate in the way must
+        never turn a shooting pause into a parked tank.
+        """
+        bot_id = bot["id"]
+        state = bot.get("state") if isinstance(bot.get("state"), dict) else {}
+        critical = state.get("critical")
+        critical = critical if isinstance(critical, dict) else {}
+        if (distance > fire_range or not self._weapon_can_recover(bot) or
+                "gunHealth" in set(str(value) for value in
+                                   (critical.get("destroyed") or ()))):
+            self._fire_halts.pop(bot_id, None)
+            return False
+        reload_time = max(0.0, _number(state.get("reload_time")))
+        if state.get("burst_active"):
+            due = True
+        elif _integer(state.get("clip_size"), 1) > 1:
+            due = (_integer(state.get("clip")) > 0 or
+                   reload_time <= FIRE_HALT_LEAD_SECONDS)
+        else:
+            due = (_number(state.get("reload_duration")) >=
+                   FIRE_HALT_MIN_RELOAD_SECONDS and
+                   reload_time <= FIRE_HALT_LEAD_SECONDS)
+        fire_seq = _integer(state.get("fire_seq"))
+        record = self._fire_halts.get(bot_id)
+        if not isinstance(record, dict) or record.get("fire_seq") != fire_seq:
+            record = {"fire_seq": fire_seq, "since": None,
+                      "cooldown_until": 0.0}
+            self._fire_halts[bot_id] = record
+        if not due:
+            record["since"] = None
+            return False
+        if _number(now) < _number(record.get("cooldown_until")):
+            return False
+        if record.get("since") is None:
+            record["since"] = _number(now)
+        if _number(now) - _number(record["since"]) >= FIRE_HALT_MAX_SECONDS:
+            record["since"] = None
+            record["cooldown_until"] = (
+                _number(now) + FIRE_HALT_COOLDOWN_SECONDS)
+            return False
+        order["throttle_override"] = 0.0
+        order["tactical_phase"] = "fire_halt"
+        return True
+
+    @staticmethod
+    def _support_join_point(bot, focus):
+        """Return a place on the firing line beside the proved shooter."""
+        anchor = focus.get("support_anchor")
+        if not isinstance(anchor, dict):
+            return None
+        state = bot.get("state") if isinstance(bot.get("state"), dict) else {}
+        position = focus.get("position") or {}
+        ax = _number(anchor.get("x"))
+        az = _number(anchor.get("z"))
+        dx = _number(position.get("x")) - ax
+        dz = _number(position.get("z")) - az
+        length = math.hypot(dx, dz)
+        if length <= 1.0:
+            return None
+        dx, dz = dx / length, dz / length
+        # Stay on the side this Bot already approaches from, so it never
+        # crosses the shooter's proved lane to take its place.
+        lateral = ((_number(state.get("x")) - ax) * dz -
+                   (_number(state.get("z")) - az) * dx)
+        if abs(lateral) <= 0.5:
+            side = 1.0 if (bot["id"] % 2) else -1.0
+        else:
+            side = 1.0 if lateral > 0.0 else -1.0
+        # A coarse grid keeps a slowly moving shooter from re-issuing this
+        # order on every planning pass.
+        return _point({
+            "x": round((ax + dz * side * SUPPORT_JOIN_OFFSET) / 4.0) * 4.0,
+            "y": _number(anchor.get("y")),
+            "z": round((az - dx * side * SUPPORT_JOIN_OFFSET) / 4.0) * 4.0,
+        })
+
     def _previous_target_order(self, bot_id, focus):
         target_key = (focus.get("target_kind"), focus.get("id"))
         orders = ((self._last_orders or {}).get("orders") or ())
@@ -1719,6 +1969,12 @@ class BotPlanner(object):
                 order[name] = dict(value) if isinstance(value, dict) else value
         if previous.get("combat_mode") == "advance_contact":
             order["move_position"] = dict(focus["position"])
+        if (previous.get("tactical_phase") == "fire_halt" and
+                previous.get("combat_mode") in ("advance_contact", "flank")):
+            # A shooting pause belongs to a current lane. Carrying it through
+            # a lost lane would hold the tank still for the whole lease.
+            order["throttle_override"] = (
+                0.78 if previous.get("combat_mode") == "flank" else 0.72)
         # The movement lease is deliberately not a launch authorization.
         order["fire_allowed"] = False
         return True
@@ -1751,7 +2007,16 @@ class BotPlanner(object):
             preferred = "engage"
         elif (previous in ("support_hold", "advance_contact") and
               distance >= far_limit - hysteresis):
-            preferred = previous
+            # The far mode is a judgement about the fight, and the fight
+            # changes: a shooter joins, a second enemy appears. Let a settled
+            # reassessment through, but never faster than the dwell lease.
+            if (far_mode in ("support_hold", "advance_contact") and
+                    far_mode != previous and
+                    _number(now) - _number(current.get("since")) >=
+                    COMBAT_MODE_DWELL_SECONDS * 2.0):
+                preferred = far_mode
+            else:
+                preferred = previous
         if (_number(now) - _number(current.get("since")) <
                 COMBAT_MODE_DWELL_SECONDS and
                 abs(distance - far_limit) <= hysteresis):
@@ -1774,7 +2039,7 @@ class BotPlanner(object):
                 isinstance(retreat.get("target_point"), dict)):
             # Route progress can change while the Bot is withdrawing.  Freeze
             # the first graph-safe endpoint so the command cannot reverse on
-            # the next one-hertz planning tick.
+            # the next planning pass.
             target = dict(retreat["target_point"])
         bx = _number(state.get("x"))
         bz = _number(state.get("z"))
@@ -1873,10 +2138,36 @@ class BotPlanner(object):
                 if distance > self._engagement_range(bot, contact):
                     continue
                 score = 0.0
+                contact_key = (str(contact.get("target_kind") or ""),
+                               _integer(contact.get("id")))
                 if reads[bot_gunnery.CAPABILITY_TARGET_PRIORITY]:
                     score += (contact["health"] / float(
                         max(1, contact["max_health"])) *
                         TARGET_HEALTH_SCORE_SPAN)
+                    # Reading the kill and reading a wasted lane are the same
+                    # competence as ranking by health: what one more round
+                    # of this gun actually does to this contact.
+                    deflections = self._deflections.get(
+                        (bot["id"], contact_key))
+                    shell_index = self._shell_index(
+                        bot.get("profile") or {}, contact,
+                        self._personality(bot["id"]), bot.get("state"),
+                        plans_shell=self._capable(
+                            bot, bot_gunnery.CAPABILITY_SHELL_CHOICE,
+                            contact_key[0], contact_key[1]),
+                        deflections=deflections)
+                    damage = self._shell_damage(
+                        bot.get("profile") or {}, shell_index)
+                    if (damage is not None and
+                            0 < contact["health"] <=
+                            damage * KILL_SHOT_DAMAGE_FRACTION):
+                        score -= KILL_SHOT_SCORE_BONUS
+                    bounced = (deflections.get(shell_index)
+                               if isinstance(deflections, dict) else None)
+                    if (isinstance(bounced, dict) and
+                            _integer(bounced.get("count")) >=
+                            BOUNCED_TARGET_MIN_COUNT):
+                        score += BOUNCED_TARGET_SCORE_PENALTY
                 score += distance * TARGET_REACH_SCORE_PER_METRE
                 if reads[bot_gunnery.CAPABILITY_TARGET_NEAREST]:
                     score += distance * NEAREST_TARGET_SCORE_PER_METRE
@@ -1887,6 +2178,10 @@ class BotPlanner(object):
                             str(contact.get("target_kind") or ""),
                             _integer(contact.get("id")))):
                     score -= RECENT_ATTACKER_SCORE_BONUS
+                if (reads[bot_gunnery.CAPABILITY_TARGET_RETALIATION] and
+                        bot["id"] in (
+                            contact.get("threatened_bot_ids") or ())):
+                    score -= THREATENING_TARGET_SCORE_BONUS
                 if (reads[bot_gunnery.CAPABILITY_TARGET_HUMAN] and
                         str(contact.get("target_kind") or "") == "human"):
                     score -= HUMAN_TARGET_SCORE_BONUS
@@ -2233,7 +2528,7 @@ class BotPlanner(object):
 
     def _rebalance_routes(self, team, bots, contacts, now,
                           protected_ids=()):
-        """Move at most one adaptable tank toward a pressured route every 4s."""
+        """Move up to two adaptable tanks toward a pressured route per pass."""
         catalog = self._route_catalog(bots)
         for bot in bots:
             route = bot.get("route") if isinstance(bot.get("route"), dict) else {}
@@ -2441,7 +2736,7 @@ class BotPlanner(object):
         bz = _number(bot["state"].get("z"))
         # Macro points describe the lane, not parking places.  Tanks keep
         # advancing until combat, safety or the final destination stops them.
-        # Consume every already-reached adjacent gate in this one 1 Hz global
+        # Consume every already-reached adjacent gate in this one global
         # tactics pass; otherwise a short next segment makes LocalDriver stop
         # at it until the following planner tick.
         while (index < route_limit and
@@ -2488,28 +2783,46 @@ class BotPlanner(object):
 
     @staticmethod
     def _assign_nearby_support(bots, contacts, assignments, protected_ids=()):
-        """Pull at most two nearby idle mobile Bots toward an active fight."""
+        """Pull at most two nearby idle mobile Bots onto a proved firing line.
+
+        A shared spot is still not a lane, so a supporter is never sent at the
+        enemy. It is sent beside the nearest teammate whose own lane on that
+        contact the worker has already proved, and only while it is healthy
+        enough to be worth adding to the fight.
+        """
         if not bots or not contacts:
             return assignments
         result = dict(assignments)
         support_counts = {}
-        active_contacts = [
-            contact for contact in contacts
-            if (contact.get("visible") and
-                bool(contact.get("shootable_by_bot_ids")))
-        ]
+        bot_by_id = dict((bot["id"], bot) for bot in bots)
+        active_contacts = []
+        for contact in contacts:
+            if not contact.get("visible"):
+                continue
+            shooters = [
+                bot_by_id[bot_id] for bot_id in
+                (contact.get("shootable_by_bot_ids") or ())
+                if bot_id in bot_by_id and
+                BotPlanner._weapon_can_recover(bot_by_id[bot_id])]
+            if shooters:
+                active_contacts.append((contact, shooters))
         if not active_contacts:
             return result
         candidates = []
         for bot in bots:
+            state = bot.get("state") if isinstance(
+                bot.get("state"), dict) else {}
             if (bot["id"] in result or bot["id"] in protected_ids or
                     str(bot.get("profile", {}).get("class_tag") or "") == "SPG" or
                     not BotPlanner._weapon_can_recover(bot) or
-                    not BotPlanner._route_donor_eligible(bot)):
+                    not BotPlanner._route_donor_eligible(bot) or
+                    _number(state.get("health"), 1.0) /
+                    max(1.0, _number(state.get("max_health"), 1.0)) <
+                    SUPPORT_MIN_HEALTH_FRACTION):
                 continue
-            bx = _number(bot["state"].get("x"))
-            bz = _number(bot["state"].get("z"))
-            for contact in active_contacts:
+            bx = _number(state.get("x"))
+            bz = _number(state.get("z"))
+            for contact, shooters in active_contacts:
                 if bot["id"] in (contact.get("shootable_by_bot_ids") or ()):
                     continue
                 distance = math.hypot(
@@ -2518,14 +2831,22 @@ class BotPlanner(object):
                 if 25.0 < distance <= SUPPORT_CONTACT_RADIUS:
                     key = (str(contact.get("target_kind") or ""),
                            _integer(contact.get("id")))
-                    candidates.append((distance, bot["id"], key, contact))
-        for unused_dist, bot_id, key, contact in sorted(candidates):
+                    anchor = min(shooters, key=lambda ally: (
+                        math.hypot(
+                            _number(ally["state"].get("x")) - bx,
+                            _number(ally["state"].get("z")) - bz),
+                        ally["id"]))
+                    candidates.append(
+                        (distance, bot["id"], key, contact, anchor))
+        for unused_dist, bot_id, key, contact, anchor in sorted(
+                candidates, key=lambda value: value[:3]):
             if bot_id in result:
                 continue
             if support_counts.get(key, 0) >= SUPPORT_CONTACT_LIMIT:
                 continue
             support = dict(contact)
             support["support_advance"] = True
+            support["support_anchor"] = _point(anchor["state"])
             result[bot_id] = support
             support_counts[key] = support_counts.get(key, 0) + 1
         return result
@@ -3099,8 +3420,11 @@ class BotPlanner(object):
         state = bot.get("state") if isinstance(bot.get("state"), dict) else {}
         health_fraction = (_number(state.get("health"), 1.0) /
                            max(1.0, _number(state.get("max_health"), 1.0)))
+        momentum = _number(self._team_momentum.get(bot["team"]))
         low_health = health_fraction <= (
-            LOW_HEALTH_BASE_FRACTION + personality["caution"] * 0.10)
+            LOW_HEALTH_BASE_FRACTION + personality["caution"] * 0.10 +
+            max(0.0, -momentum) * LOW_HEALTH_LOSING_SHIFT -
+            max(0.0, momentum) * LOW_HEALTH_WINNING_SHIFT)
         recent_hit = self._recent_hit(bot["id"], now)
         threat_contact = self._recent_threat_contact(bot, contacts, now)
         withdraw_after_hit = self._hit_requires_withdrawal(
@@ -3267,19 +3591,51 @@ class BotPlanner(object):
             return order
 
         if not locally_shootable:
-            if focus.get("support_advance"):
+            join_point = (self._support_join_point(bot, focus)
+                          if focus.get("support_advance") else None)
+            support = self._support_states.get(bot["id"])
+            if (join_point is not None and isinstance(support, dict) and
+                    _number(now) < _number(support.get("retry_at"))):
+                join_point = None
+            if (join_point is not None and
+                    self._local_edge(bot, focus, contacts, team_bots or ()) <
+                    SUPPORT_MIN_LOCAL_EDGE):
+                join_point = None
+            arrived = bool(
+                join_point is not None and math.hypot(
+                    join_point["x"] - bx,
+                    join_point["z"] - bz) <= SUPPORT_JOIN_ARRIVAL_RADIUS)
+            if join_point is not None:
+                if not isinstance(support, dict):
+                    support = {"arrived_at": None, "retry_at": 0.0}
+                    self._support_states[bot["id"]] = support
+                if not arrived:
+                    support["arrived_at"] = None
+                elif support.get("arrived_at") is None:
+                    support["arrived_at"] = _number(now)
+                elif (_number(now) - _number(support["arrived_at"]) >=
+                      SUPPORT_JOIN_PATIENCE_SECONDS):
+                    support["arrived_at"] = None
+                    support["retry_at"] = (
+                        _number(now) + SUPPORT_JOIN_RETRY_SECONDS)
+                    join_point = None
+            if join_point is not None:
                 self._engage_anchors.pop(bot["id"], None)
                 self._combat_states.pop(bot["id"], None)
                 self._retreat_states.pop(bot["id"], None)
                 self._cover_states.pop(bot["id"], None)
+                # No lane is proved for this Bot yet, so it carries no target
+                # and no fire permission; the ordinary assignment takes over
+                # on the first observation that gives it one.
                 order["target_id"] = None
                 order.pop("target_kind", None)
                 order["aim_position"] = dict(focus["position"])
                 order["face_position"] = dict(focus["position"])
-                order["combat_mode"] = "advance_contact"
-                order["move_position"] = dict(focus["position"])
+                order["combat_mode"] = "support_join"
+                order["move_position"] = (
+                    _point(state) if arrived else join_point)
                 order["fire_allowed"] = False
-                order["throttle_override"] = 0.85
+                order["throttle_override"] = 0.0 if arrived else 0.85
                 return order
             if focus.get("movement_lease"):
                 if (bot["id"] in self._cover_states and
@@ -3319,13 +3675,25 @@ class BotPlanner(object):
             order["move_position"] = self._flank_point(
                 bot, focus, desired_range, team_bots or ())
             order["throttle_override"] = 0.78
+            self._apply_fire_halt(order, bot, now, distance, fire_range)
             return order
+        # Closing the range is a judgement about this fight, not a habit:
+        # temperament sets the baseline, and the scoreboard, the balance
+        # around the focus and what the vehicle is for move it. A gun that
+        # is outnumbered where it stands holds its lane and keeps shooting;
+        # the same gun presses once the fight tips its way.
+        local_edge = self._local_edge(bot, focus, contacts, team_bots or ())
         advance_score = (
             personality["aggression"] * 0.95 +
             personality["initiative"] * 0.40 +
             support_score * (0.45 + personality["teamwork"] * 0.25) -
-            personality["caution"] * 0.35)
-        threshold = 0.12 if dominant == "brawler" else 0.22
+            personality["caution"] * 0.35 +
+            momentum * MOMENTUM_ADVANCE_WEIGHT +
+            local_edge * LOCAL_EDGE_ADVANCE_WEIGHT)
+        if self._standoff_role(profile):
+            advance_score -= STANDOFF_ROLE_ADVANCE_PENALTY
+        threshold = (BRAWLER_ADVANCE_THRESHOLD if dominant == "brawler"
+                     else ADVANCE_THRESHOLD)
         far_mode = ("advance_contact" if advance_score >= threshold
                     else "support_hold")
         range_mode = self._stable_range_mode(
@@ -3334,11 +3702,15 @@ class BotPlanner(object):
         enemy_health_fraction = (
             _number(focus.get("health"), 1.0) /
             max(1.0, _number(focus.get("max_health"), 1.0)))
+        # This branch already holds a proved lane, so a movement lease here
+        # only means the gun is reloading - exactly when closing costs no
+        # shot. The shooting pause below still stops the hull for the round.
         finish_push = bool(
-            not focus.get("movement_lease") and
             enemy_health_fraction <= 0.35 and
             health_fraction >= 0.50 and
             distance > 35.0 and
+            # Chasing a cripple into its friends trades a kill for a tank.
+            local_edge >= FINISH_PUSH_MIN_LOCAL_EDGE and
             (class_tag in ("heavyTank", "mediumTank", "lightTank") or
              (class_tag == "AT-SPG" and
               _number(profile.get("armor")) >= 120.0)))
@@ -3355,6 +3727,7 @@ class BotPlanner(object):
                 order["combat_mode"] = "advance_contact"
                 order["move_position"] = dict(focus["position"])
                 order["throttle_override"] = 0.72
+                self._apply_fire_halt(order, bot, now, distance, fire_range)
             elif range_mode == "support_hold":
                 order["combat_mode"] = "support_hold"
                 order["move_position"] = _point(state)
@@ -3383,6 +3756,7 @@ class BotPlanner(object):
             order["combat_mode"] = "advance_contact"
             order["move_position"] = dict(focus["position"])
             order["throttle_override"] = 0.85
+            self._apply_fire_halt(order, bot, now, distance, fire_range)
         elif distance < close_limit and dominant != "brawler":
             # This must precede the general firing-envelope hold below because
             # close_limit is always inside that envelope. Keep firing while a
