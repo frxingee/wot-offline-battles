@@ -937,6 +937,114 @@ class SimulationWorkerStateTests(unittest.TestCase):
             message.get('type') == 'snapshot'
             for message in second_connection.messages))
 
+    def _ledger_round(self, entries):
+        state = BattleState(map_name='01_karelia', team_size=1)
+        state.client_build = CLIENT_BUILD_0922
+        state.phase = 'battle'
+        worker_connection = _Connection()
+        worker = SimulationWorker(
+            worker_connection, ('127.0.0.1', 1000),
+            capabilities=(LEAN_SNAPSHOT_MANIFEST_CAPABILITY,))
+        state.simulation_worker = worker
+        connection = _Connection()
+        player = Player(
+            1, connection, ('127.0.0.1', 1001),
+            capabilities=(LEAN_SNAPSHOT_MANIFEST_CAPABILITY,))
+        state.players = {1: player}
+        state.bot_authority_id = SIMULATION_WORKER_AUTHORITY_ID
+        state.bot_roster = []
+        for index in range(entries):
+            state.destructibles[('fragile', index, 0, None)] = {
+                'destructible_kind': 'fragile', 'chunk_id': index,
+                'item_index': 0, 'revision': index + 1,
+                'padding': 'x' * 200}
+        state.destructible_revision = entries
+        return state, worker, worker_connection, player, connection
+
+    @staticmethod
+    def _snapshots(connection):
+        return [message for message in connection.messages
+                if message.get('type') == 'snapshot']
+
+    def test_snapshot_fit_check_keeps_wire_headroom(self):
+        limit = server_module.MAX_LINE_BYTES
+        margin = server_module.SNAPSHOT_WIRE_MARGIN_BYTES
+        overhead = len(json.dumps({'body': ''}, separators=(',', ':')))
+        fits = {'body': 'x' * (limit - margin - overhead)}
+        self.assertTrue(server_module._snapshot_fits_wire(fits))
+        fits['body'] += 'x'
+        self.assertFalse(server_module._snapshot_fits_wire(fits))
+        self.assertTrue(server_module._snapshot_fits_wire({'body': object()}))
+
+    def test_ledger_too_large_beside_manifest_follows_on_next_snapshot(self):
+        state, worker, worker_connection, player, connection = (
+            self._ledger_round(3))
+
+        def fits(message):
+            return 'bot_manifest' not in message
+
+        with mock.patch.object(
+                server_module, '_snapshot_fits_wire', side_effect=fits), \
+                mock.patch.object(server_module, '_server_log_limited') as log:
+            for _unused in range(4):
+                state.tick_once(1.0 / TICK_HZ)
+
+        for endpoint, stream in ((worker, worker_connection),
+                                 (player, connection)):
+            snapshots = self._snapshots(stream)
+            self.assertIn('bot_manifest', snapshots[0])
+            self.assertNotIn('destructibles', snapshots[0])
+            self.assertNotIn('bot_manifest', snapshots[1])
+            self.assertEqual(3, len(snapshots[1]['destructibles']))
+            self.assertTrue(all(
+                'destructibles' not in message for message in snapshots[2:]))
+            self.assertTrue(endpoint.connected)
+            self.assertEqual(3, endpoint.destructible_revision_sent)
+        self.assertEqual(2, log.call_count)
+        self.assertIsNone(state.battle_result)
+        self.assertIs(player, state.players.get(1))
+        self.assertIs(worker, state.simulation_worker)
+
+    def test_oversized_ledger_is_withheld_without_ending_the_round(self):
+        state, worker, worker_connection, player, connection = (
+            self._ledger_round(1400))
+        self.assertGreater(
+            len(json.dumps(list(state.destructibles.values()))),
+            server_module.MAX_LINE_BYTES)
+
+        with mock.patch.object(server_module, '_server_log') as log:
+            for _unused in range(6):
+                state.tick_once(1.0 / TICK_HZ)
+
+        self.assertEqual(6, len(self._snapshots(worker_connection)))
+        self.assertEqual(3, len(self._snapshots(connection)))
+        for stream in (worker_connection, connection):
+            self.assertTrue(all(
+                'destructibles' not in message
+                for message in self._snapshots(stream)))
+        self.assertFalse(any(
+            call.args[0].startswith('OUTBOUND FAILURE')
+            for call in log.call_args_list))
+        self.assertTrue(player.connected)
+        self.assertTrue(worker.connected)
+        self.assertIsNone(state.battle_result)
+        self.assertIs(player, state.players.get(1))
+        self.assertIs(worker, state.simulation_worker)
+        # After the manifest-free retry also fails, the ledger waits for the
+        # periodic refresh instead of being serialized on every tick.
+        self.assertEqual(
+            2 + server_module.DESTRUCTIBLE_REFRESH_TICKS,
+            worker.destructible_retry_tick)
+
+        state.destructibles.clear()
+        state.destructibles[('fragile', 1, 0, None)] = {
+            'destructible_kind': 'fragile', 'chunk_id': 1,
+            'item_index': 0, 'revision': 1}
+        worker.destructible_retry_tick = -1
+        state.tick_once(1.0 / TICK_HZ)
+        self.assertEqual(
+            1, len(self._snapshots(worker_connection)[-1]['destructibles']))
+
     def test_legacy_v5_replica_keeps_manifest_in_every_snapshot(self):
         state = BattleState(map_name='01_karelia', team_size=1)
         state.client_build = CLIENT_BUILD_0922

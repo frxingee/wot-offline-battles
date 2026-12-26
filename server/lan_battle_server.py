@@ -109,6 +109,8 @@ PLAYER_LANDING_HISTORY = 64
 BOT_FIRE_DURATION_SECONDS = 10.0
 BOT_FIRE_TICK_SECONDS = 1.0
 MAX_LINE_BYTES = 256 * 1024
+# Headroom for the newline and a per-endpoint server-time clamp.
+SNAPSHOT_WIRE_MARGIN_BYTES = 1024
 # Overlay member payloads travel as one base64 JSON line; the store bounds
 # member size, so the line cap is the base64 expansion plus framing slack.
 MAX_OVERLAY_LINE_BYTES = MAX_OVERLAY_MEMBER_BYTES * 4 // 3 + 1024 * 1024
@@ -1655,6 +1657,16 @@ def _monotonic_endpoint_server_time(endpoint, message):
     return outgoing
 
 
+def _snapshot_fits_wire(message):
+    """Report whether a snapshot can be framed with room for clock clamps."""
+    try:
+        size = len(json.dumps(message, separators=(",", ":")).encode("utf-8"))
+    except Exception:
+        # The real send path owns the encode-error diagnostic.
+        return True
+    return size + SNAPSHOT_WIRE_MARGIN_BYTES <= MAX_LINE_BYTES
+
+
 class _EndpointSendMixin:
     """Keep slow TCP writers off the simulation and handler threads."""
 
@@ -2161,6 +2173,7 @@ class Player(_EndpointSendMixin):
     bot_manifest_tick_sent: int = -1
     bot_order_tick_sent: int = -1
     destructible_tick_sent: int = -1
+    destructible_retry_tick: int = -1
 
 
 @dataclass
@@ -2189,6 +2202,7 @@ class SimulationWorker(_EndpointSendMixin):
     bot_manifest_tick_sent: int = -1
     bot_order_tick_sent: int = -1
     destructible_tick_sent: int = -1
+    destructible_retry_tick: int = -1
 
 
 class BattleState:
@@ -3417,6 +3431,7 @@ class BattleState:
             player.bot_manifest_tick_sent = -1
             player.bot_order_tick_sent = -1
             player.destructible_tick_sent = -1
+            player.destructible_retry_tick = -1
             player.battle_ready_round = 0
         worker = self.simulation_worker
         if worker is not None and worker.connected:
@@ -3425,6 +3440,7 @@ class BattleState:
             worker.bot_manifest_tick_sent = -1
             worker.bot_order_tick_sent = -1
             worker.destructible_tick_sent = -1
+            worker.destructible_retry_tick = -1
             worker.battle_ready_round = 0
             worker.simulation_progress_round_id = 0
             worker.simulation_progress_authority_epoch = -1
@@ -13640,10 +13656,11 @@ class BattleState:
                 snapshot_tick - player.bot_order_tick_sent >=
                 BOT_ORDER_REFRESH_TICKS)
             needs_destructibles = bool(
-                player.destructible_revision_sent !=
-                snapshot_destructible_revision or
-                snapshot_tick - player.destructible_tick_sent >=
-                DESTRUCTIBLE_REFRESH_TICKS)
+                snapshot_tick >= player.destructible_retry_tick and (
+                    player.destructible_revision_sent !=
+                    snapshot_destructible_revision or
+                    snapshot_tick - player.destructible_tick_sent >=
+                    DESTRUCTIBLE_REFRESH_TICKS))
             if (not includes_manifest or needs_orders or
                     needs_destructibles):
                 outgoing = dict(snapshot)
@@ -13653,6 +13670,25 @@ class BattleState:
                 outgoing["bot_orders"] = snapshot_orders
             if needs_destructibles:
                 outgoing["destructibles"] = snapshot_destructibles
+                if not _snapshot_fits_wire(outgoing):
+                    # The ledger is a resync of destruction events that were
+                    # already delivered one by one. Withhold only the ledger
+                    # so the round keeps its positions, manifest, and orders.
+                    # It usually fits beside the next snapshot, which carries
+                    # no manifest; otherwise retry at the refresh cadence
+                    # instead of serializing a hopeless frame every tick.
+                    del outgoing["destructibles"]
+                    needs_destructibles = False
+                    player.destructible_retry_tick = snapshot_tick + (
+                        1 if needs_manifest and supports_lean_manifest
+                        else DESTRUCTIBLE_REFRESH_TICKS)
+                    _server_log_limited(
+                        ("destructible_ledger_withheld", id(player)),
+                        "SNAPSHOT DESTRUCTIBLES WITHHELD round=%s tick=%s "
+                        "entries=%d with_manifest=%s" % (
+                            snapshot_round_id, snapshot_tick,
+                            len(snapshot_destructibles),
+                            bool(includes_manifest)))
             # A manifest-bearing snapshot is a rare lineage barrier and must
             # not be replaced. Steady snapshots occupy one latest-only slot.
             with self.lock:
