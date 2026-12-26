@@ -3247,6 +3247,138 @@ class BotAggressionRoundThreeTests(unittest.TestCase):
         self.assertEqual(2, len(support_ids))
         self.assertNotIn(11, support_ids)
 
+    def _support_line(self):
+        route = self._route()
+        bots = [_bot(11 + i, 1, i, route, 'mediumTank', {'brawler': 0.5})
+                for i in range(3)]
+        positions = ((0.0, 0.0), (40.0, -30.0), (60.0, -40.0))
+        for bot, (x, z) in zip(bots, positions):
+            bot['state'] = dict(
+                _weapon_state(_state(bot['id'], 1, x, z)), world_pose=True)
+        contact = {
+            'id': 2, 'target_kind': 'human', 'visible': True,
+            'position': {'x': 0.0, 'y': 0.0, 'z': 150.0},
+            'shootable_by_bot_ids': [11],
+        }
+        return bots, contact
+
+    def test_supporters_of_one_shooter_take_separate_places(self):
+        bots, contact = self._support_line()
+        assigned = BotPlanner._assign_nearby_support(
+            bots, [contact], {11: contact})
+        first = assigned[12]['support_point']
+        second = assigned[13]['support_point']
+        # Both approach from the same side; the second is stepped outward
+        # instead of being sent onto the first one's place.
+        self.assertEqual((16.0, 0.0), (first['x'], first['z']))
+        self.assertEqual((28.0, 0.0), (second['x'], second['z']))
+        self.assertEqual(
+            first, BotPlanner._support_join_point(bots[1], assigned[12]))
+        self.assertEqual(
+            second, BotPlanner._support_join_point(bots[2], assigned[13]))
+
+    def test_supporter_keeps_off_human_teammate_and_that_players_shot(self):
+        bots, contact = self._support_line()
+        beside = {'id': 1, 'team': 1, 'alive': True, 'x': 20.0, 'z': 4.0}
+        assigned = BotPlanner._assign_nearby_support(
+            bots[:2], [contact], {11: contact}, humans=[beside])
+        # Both places on the player's side are too close to that player.
+        self.assertEqual(
+            (-16.0, 0.0),
+            (assigned[12]['support_point']['x'],
+             assigned[12]['support_point']['z']))
+
+        # A player shooting from behind the line has both near places in
+        # the way of the shot; the supporter steps out to a clear one.
+        behind = {'id': 1, 'team': 1, 'alive': True, 'x': 16.0, 'z': -60.0}
+        assigned = BotPlanner._assign_nearby_support(
+            bots[:2], [contact], {11: contact}, humans=[behind])
+        point = assigned[12]['support_point']
+        self.assertFalse(BotPlanner._support_slot_blocks_human(
+            point, contact, [behind]))
+        self.assertNotEqual((16.0, 0.0), (point['x'], point['z']))
+
+        crowd = [
+            {'id': 1 + i, 'team': 1, 'alive': True, 'x': x, 'z': 0.0}
+            for i, x in enumerate((-28.0, -16.0, 16.0, 28.0))]
+        assigned = BotPlanner._assign_nearby_support(
+            bots[:2], [contact], {11: contact}, humans=crowd)
+        self.assertNotIn(12, assigned)
+
+    def _march(self, follower_z, leader_x=0.0, leader_speed=8.0,
+               leader_yaw=0.0, follower_speed=8.0):
+        route = self._route()
+        leader = _bot(11, 1, 0, route, 'heavyTank', {'brawler': 0.5})
+        follower = _bot(12, 1, 1, route, 'mediumTank', {'brawler': 0.5})
+        leader['state'] = dict(
+            _state(11, 1, leader_x, 0.0), speed=leader_speed, yaw=leader_yaw)
+        follower['state'] = dict(
+            _state(12, 1, 0.0, follower_z), speed=follower_speed, yaw=0.0)
+        return leader, follower
+
+    @staticmethod
+    def _route_order():
+        return {'combat_mode': 'route', 'throttle_override': None}
+
+    def test_marching_bot_eases_off_behind_a_moving_teammate(self):
+        planner = BotPlanner()
+        leader, follower = self._march(-15.0)
+        team = [leader, follower]
+        order = self._route_order()
+        self.assertTrue(planner._apply_convoy_gap(order, follower, team, ()))
+        self.assertEqual(0.55, order['throttle_override'])
+        # The vehicle in front is never slowed, so the pair cannot deadlock.
+        order = self._route_order()
+        self.assertFalse(planner._apply_convoy_gap(order, leader, team, ()))
+        self.assertIsNone(order['throttle_override'])
+
+        # The gap is held until it has really opened, then released.
+        follower['state']['z'] = -24.0
+        order = self._route_order()
+        self.assertTrue(planner._apply_convoy_gap(order, follower, team, ()))
+        follower['state']['z'] = -30.0
+        order = self._route_order()
+        self.assertFalse(planner._apply_convoy_gap(order, follower, team, ()))
+        follower['state']['z'] = -24.0
+        order = self._route_order()
+        self.assertFalse(planner._apply_convoy_gap(order, follower, team, ()))
+
+    def test_marching_bot_keeps_full_throttle_when_nobody_leads_it(self):
+        cases = (
+            dict(follower_z=-15.0, leader_speed=0.0),
+            dict(follower_z=-15.0, leader_x=12.0),
+            dict(follower_z=-15.0, leader_yaw=3.14159),
+            dict(follower_z=-2.0),
+            dict(follower_z=-15.0, follower_speed=0.0),
+        )
+        for case in cases:
+            with self.subTest(case=case):
+                planner = BotPlanner()
+                leader, follower = self._march(**case)
+                order = self._route_order()
+                self.assertFalse(planner._apply_convoy_gap(
+                    order, follower, [leader, follower], ()))
+                self.assertIsNone(order['throttle_override'])
+
+        planner = BotPlanner()
+        leader, follower = self._march(-15.0)
+        for order in ({'combat_mode': 'hold', 'throttle_override': None},
+                      {'combat_mode': 'route', 'throttle_override': 0.0}):
+            expected = order['throttle_override']
+            self.assertFalse(planner._apply_convoy_gap(
+                order, follower, [leader, follower], ()))
+            self.assertEqual(expected, order['throttle_override'])
+
+    def test_marching_bot_does_not_push_up_behind_a_human_teammate(self):
+        planner = BotPlanner()
+        unused_leader, follower = self._march(-15.0)
+        human = {'id': 1, 'team': 1, 'alive': True,
+                 'x': 0.0, 'z': 0.0, 'yaw': 0.0, 'speed': 6.0}
+        order = self._route_order()
+        self.assertTrue(planner._apply_convoy_gap(
+            order, follower, [follower], [human]))
+        self.assertEqual(0.55, order['throttle_override'])
+
     def test_flank_counts_reloading_teammate_as_partner(self):
         route = self._route()
         flanker = _bot(11, 1, 0, route, 'mediumTank', {'flanker': 0.62})

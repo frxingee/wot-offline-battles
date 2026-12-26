@@ -68,6 +68,20 @@ SUPPORT_CONTACT_LIMIT = 2
 # proved, instead of driving onto the enemy's coordinates.
 SUPPORT_JOIN_OFFSET = 14.0
 SUPPORT_JOIN_ARRIVAL_RADIUS = 12.0
+# A supporter never parks on a human teammate or across that player's line
+# to the contact it is joining.
+SUPPORT_HUMAN_CLEARANCE = 16.0
+SUPPORT_HUMAN_LANE_HALF_WIDTH = 7.0
+# A travelling Bot eases off behind a teammate moving the same way instead of
+# closing up to its hull. It never stops for one, and a slow or halted
+# teammate is left to the local driver to pass.
+CONVOY_GAP_ENGAGE = 20.0
+CONVOY_GAP_RELEASE = 28.0
+CONVOY_GAP_MIN_AHEAD = 4.0
+CONVOY_GAP_HALF_WIDTH = 7.5
+CONVOY_GAP_MIN_SPEED = 1.0
+CONVOY_GAP_MAX_HEADING_DELTA = 1.05
+CONVOY_GAP_THROTTLE = 0.55
 SUPPORT_MIN_HEALTH_FRACTION = 0.45
 SUPPORT_MIN_LOCAL_EDGE = -0.34
 # Standing on the firing line without a lane of its own helps nobody. After
@@ -266,6 +280,7 @@ class BotPlanner(object):
         self._team_momentum = {1: 0.0, 2: 0.0}
         self._fire_halts = {}
         self._support_states = {}
+        self._convoy_gaps = set()
 
     def reset(self, round_id=None):
         """Start a clean round.
@@ -299,6 +314,7 @@ class BotPlanner(object):
         self._team_momentum = {1: 0.0, 2: 0.0}
         self._fire_halts = {}
         self._support_states = {}
+        self._convoy_gaps = set()
 
     def _capable(self, bot, capability, *occasion):
         """Return whether one Bot does the tactically right thing this time.
@@ -808,8 +824,14 @@ class BotPlanner(object):
             assignments = self._prioritize_base_invaders(
                 team, team_bots, contacts[team], assignments,
                 defenders.get(team, {}), defense)
+            humans = [raw for raw in players or ()
+                      if isinstance(raw, dict) and
+                      _integer(raw.get("team")) == team and
+                      raw.get("alive", True) and
+                      raw.get("participating", True)]
             assignments = self._assign_nearby_support(
-                team_bots, contacts[team], assignments, protected_ids)
+                team_bots, contacts[team], assignments, protected_ids,
+                humans)
             for bot in team_bots:
                 commanded_focus = self._team_order_focus(
                     team_order_by_bot.get(bot["id"]), bot, contacts[team])
@@ -830,6 +852,7 @@ class BotPlanner(object):
                 self._apply_team_order(
                     order, bot, team_order_by_bot.get(bot["id"]),
                     players, defense, route_point, turnback_point)
+                self._apply_convoy_gap(order, bot, team_bots, humans)
                 orders.append(order)
         orders.sort(key=lambda value: value["id"])
         payload = {"orders": orders}
@@ -939,6 +962,7 @@ class BotPlanner(object):
         for bot_id in list(self._artillery_anchors):
             if bot_id not in live_bots:
                 del self._artillery_anchors[bot_id]
+        self._convoy_gaps.intersection_update(live_bots)
         for states in (self._fire_halts, self._support_states):
             for bot_id in list(states):
                 if bot_id not in live_bots:
@@ -1910,12 +1934,61 @@ class BotPlanner(object):
         order["tactical_phase"] = "fire_halt"
         return True
 
+    def _apply_convoy_gap(self, order, bot, team_bots, humans):
+        """Open a following distance on the march without stopping anyone."""
+        bot_id = bot["id"]
+        if (order.get("combat_mode") != "route" or
+                order.get("throttle_override") is not None):
+            self._convoy_gaps.discard(bot_id)
+            return False
+        state = bot.get("state") if isinstance(bot.get("state"), dict) else {}
+        if _number(state.get("speed")) < CONVOY_GAP_MIN_SPEED:
+            self._convoy_gaps.discard(bot_id)
+            return False
+        bx = _number(state.get("x"))
+        bz = _number(state.get("z"))
+        yaw = _number(state.get("yaw"))
+        fx, fz = math.sin(yaw), math.cos(yaw)
+        limit = (CONVOY_GAP_RELEASE if bot_id in self._convoy_gaps
+                 else CONVOY_GAP_ENGAGE)
+        leaders = [ally["state"] for ally in team_bots or ()
+                   if ally["id"] != bot_id and
+                   isinstance(ally.get("state"), dict)]
+        leaders.extend(humans or ())
+        for leader in leaders:
+            if _number(leader.get("speed")) < CONVOY_GAP_MIN_SPEED:
+                continue
+            dx = _number(leader.get("x")) - bx
+            dz = _number(leader.get("z")) - bz
+            ahead = dx * fx + dz * fz
+            if not CONVOY_GAP_MIN_AHEAD < ahead < limit:
+                continue
+            if abs(dx * fz - dz * fx) > CONVOY_GAP_HALF_WIDTH:
+                continue
+            delta = ((_number(leader.get("yaw")) - yaw + math.pi) %
+                     (math.pi * 2.0) - math.pi)
+            if abs(delta) > CONVOY_GAP_MAX_HEADING_DELTA:
+                continue
+            self._convoy_gaps.add(bot_id)
+            order["throttle_override"] = CONVOY_GAP_THROTTLE
+            return True
+        self._convoy_gaps.discard(bot_id)
+        return False
+
     @staticmethod
     def _support_join_point(bot, focus):
         """Return a place on the firing line beside the proved shooter."""
+        if isinstance(focus.get("support_point"), dict):
+            return dict(focus["support_point"])
+        slots = BotPlanner._support_join_slots(bot, focus)
+        return slots[0][1] if slots else None
+
+    @staticmethod
+    def _support_join_slots(bot, focus):
+        """List firing-line places beside the shooter, nearest side first."""
         anchor = focus.get("support_anchor")
         if not isinstance(anchor, dict):
-            return None
+            return []
         state = bot.get("state") if isinstance(bot.get("state"), dict) else {}
         position = focus.get("position") or {}
         ax = _number(anchor.get("x"))
@@ -1924,23 +1997,52 @@ class BotPlanner(object):
         dz = _number(position.get("z")) - az
         length = math.hypot(dx, dz)
         if length <= 1.0:
-            return None
+            return []
         dx, dz = dx / length, dz / length
-        # Stay on the side this Bot already approaches from, so it never
-        # crosses the shooter's proved lane to take its place.
+        # Stay on the side this Bot already approaches from, so it does not
+        # cross the shooter's proved lane unless its own side is full.
         lateral = ((_number(state.get("x")) - ax) * dz -
                    (_number(state.get("z")) - az) * dx)
         if abs(lateral) <= 0.5:
             side = 1.0 if (bot["id"] % 2) else -1.0
         else:
             side = 1.0 if lateral > 0.0 else -1.0
-        # A coarse grid keeps a slowly moving shooter from re-issuing this
-        # order on every planning pass.
-        return _point({
-            "x": round((ax + dz * side * SUPPORT_JOIN_OFFSET) / 4.0) * 4.0,
-            "y": _number(anchor.get("y")),
-            "z": round((az - dx * side * SUPPORT_JOIN_OFFSET) / 4.0) * 4.0,
-        })
+        slots = []
+        for slot_side, rank in ((side, 1), (side, 2), (-side, 1), (-side, 2)):
+            offset = slot_side * rank * SUPPORT_JOIN_OFFSET
+            # A coarse grid keeps a slowly moving shooter from re-issuing
+            # this order on every planning pass.
+            slots.append(((int(slot_side), rank), _point({
+                "x": round((ax + dz * offset) / 4.0) * 4.0,
+                "y": _number(anchor.get("y")),
+                "z": round((az - dx * offset) / 4.0) * 4.0,
+            })))
+        return slots
+
+    @staticmethod
+    def _support_slot_blocks_human(point, focus, humans):
+        """Tell whether a slot crowds a human teammate or that player's shot."""
+        position = focus.get("position") or {}
+        tx = _number(position.get("x"))
+        tz = _number(position.get("z"))
+        px = _number(point.get("x"))
+        pz = _number(point.get("z"))
+        for human in humans or ():
+            hx = _number(human.get("x"))
+            hz = _number(human.get("z"))
+            if math.hypot(px - hx, pz - hz) < SUPPORT_HUMAN_CLEARANCE:
+                return True
+            lx, lz = tx - hx, tz - hz
+            length_sq = lx * lx + lz * lz
+            if length_sq <= 1.0:
+                continue
+            along = ((px - hx) * lx + (pz - hz) * lz) / length_sq
+            if not 0.0 < along < 1.0:
+                continue
+            if (math.hypot(px - (hx + lx * along), pz - (hz + lz * along)) <
+                    SUPPORT_HUMAN_LANE_HALF_WIDTH):
+                return True
+        return False
 
     def _previous_target_order(self, bot_id, focus):
         target_key = (focus.get("target_kind"), focus.get("id"))
@@ -2782,13 +2884,15 @@ class BotPlanner(object):
         return _point(waypoints[max(0, index - 1)])
 
     @staticmethod
-    def _assign_nearby_support(bots, contacts, assignments, protected_ids=()):
+    def _assign_nearby_support(bots, contacts, assignments, protected_ids=(),
+                               humans=()):
         """Pull at most two nearby idle mobile Bots onto a proved firing line.
 
         A shared spot is still not a lane, so a supporter is never sent at the
         enemy. It is sent beside the nearest teammate whose own lane on that
         contact the worker has already proved, and only while it is healthy
-        enough to be worth adding to the fight.
+        enough to be worth adding to the fight. Each supporter gets its own
+        place there, clear of the others and of every human teammate.
         """
         if not bots or not contacts:
             return assignments
@@ -2809,6 +2913,7 @@ class BotPlanner(object):
         if not active_contacts:
             return result
         candidates = []
+        supporters = []
         for bot in bots:
             state = bot.get("state") if isinstance(
                 bot.get("state"), dict) else {}
@@ -2847,8 +2952,29 @@ class BotPlanner(object):
             support = dict(contact)
             support["support_advance"] = True
             support["support_anchor"] = _point(anchor["state"])
+            support["support_anchor_id"] = anchor["id"]
             result[bot_id] = support
+            supporters.append(bot_id)
             support_counts[key] = support_counts.get(key, 0) + 1
+        # Slots are handed out in Bot-id order, not by distance, so two
+        # supporters of one shooter never swap places as they close in.
+        taken = set()
+        for bot_id in sorted(supporters):
+            support = result[bot_id]
+            for slot, point in BotPlanner._support_join_slots(
+                    bot_by_id[bot_id], support):
+                slot_key = (support["support_anchor_id"],) + slot
+                if (slot_key in taken or
+                        BotPlanner._support_slot_blocks_human(
+                            point, support, humans)):
+                    continue
+                taken.add(slot_key)
+                support["support_point"] = point
+                break
+            else:
+                # No free place on this firing line: stay on the route
+                # rather than stacking onto a teammate.
+                del result[bot_id]
         return result
 
     @staticmethod
