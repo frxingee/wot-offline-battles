@@ -59,6 +59,15 @@ BASE_DEFENSE_RELEASE_SECONDS = 3.0
 MAX_BASE_CAPTURERS = 3
 CAPTURE_STAGING_RADIUS = 30.0
 MIN_ROUTE_CLASS_AFFINITY = 0.20
+# Vehicle classes that can fight from a route ending beside their own base.
+HOLDING_ROUTE_CLASSES = ("AT-SPG", "SPG")
+# Battle-report bookkeeping: a hull that stays inside this radius for this
+# long is standing, and an ordered goal farther than the reach radius means it
+# was told to drive somewhere and is not doing so.
+ACTIVITY_STILL_RADIUS = 1.5
+ACTIVITY_STILL_SECONDS = 3.0
+ACTIVITY_MAX_STEP_SECONDS = 1.0
+ACTIVITY_GOAL_REACHED_RADIUS = 15.0
 RECENT_HIT_SECONDS = 3.5
 RECENT_ATTACKER_SCORE_BONUS = 140.0
 DEFLECTION_MEMORY_SECONDS = 25.0
@@ -288,6 +297,9 @@ class BotPlanner(object):
         self._fire_halts = {}
         self._support_states = {}
         self._convoy_gaps = set()
+        self._route_redeployments = {}
+        self._activity = {}
+        self._activity_frame = ()
 
     def reset(self, round_id=None):
         """Start a clean round.
@@ -322,6 +334,9 @@ class BotPlanner(object):
         self._fire_halts = {}
         self._support_states = {}
         self._convoy_gaps = set()
+        self._route_redeployments = {}
+        self._activity = {}
+        self._activity_frame = ()
 
     def _capable(self, bot, capability, *occasion):
         """Return whether one Bot does the tactically right thing this time.
@@ -801,7 +816,7 @@ class BotPlanner(object):
         return order
 
     def build_orders(self, manifest, bot_states, players, now,
-                     defense=None, team_orders=None):
+                     defense=None, team_orders=None, live=False):
         known_targets = self.known_targets(bot_states, players)
         contacts = self._prune_contacts(known_targets, now)
         bots = self._alive_bots(manifest, bot_states)
@@ -823,6 +838,7 @@ class BotPlanner(object):
                                key=lambda value: value["id"])
             team_axis = team_axes[team]
             protected_ids = set(defenders.get(team, {}))
+            self._redeploy_holding_routes(team_bots, team_axis)
             self._rebalance_routes(
                 team, team_bots, contacts[team], now, protected_ids)
             capture_ids = self._update_base_capture(
@@ -869,7 +885,84 @@ class BotPlanner(object):
             self.revision += 1
             self._last_order_signature = signature_payload
         self._last_orders = payload
+        self._activity_frame = tuple(
+            (bot["id"], _number(bot["state"].get("x")),
+             _number(bot["state"].get("z")))
+            for bot in bots if bot["state"].get("world_pose", True))
+        if live:
+            self.record_activity(now)
         return {"revision": self.revision, "orders": orders}
+
+    def record_activity(self, now):
+        """Account for where each living bot stood during the last pass.
+
+        Standing with a target is fighting and is not counted. Standing
+        without one is ``stuck`` when the current order still points somewhere
+        else, and ``parked`` when the bot is already where it was sent. The
+        first seconds of any stop are ignored, so ordinary halts do not add up.
+        """
+        now = _number(now)
+        orders = dict((order["id"], order) for order in
+                      (self._last_orders or {}).get("orders") or ())
+        for bot_id, x, z in self._activity_frame:
+            record = self._activity.get(bot_id)
+            if record is None:
+                self._activity[bot_id] = {
+                    "lived": 0.0, "stuck": 0.0, "parked": 0.0,
+                    "longest": 0.0, "longest_kind": "", "longest_mode": "",
+                    "longest_x": x, "longest_z": z,
+                    "anchor": (x, z), "still": 0.0, "idle": 0.0, "seen": now,
+                }
+                continue
+            step = _clamp(now - record["seen"], 0.0,
+                          ACTIVITY_MAX_STEP_SECONDS)
+            record["seen"] = now
+            record["lived"] += step
+            if math.hypot(x - record["anchor"][0],
+                          z - record["anchor"][1]) > ACTIVITY_STILL_RADIUS:
+                record["anchor"] = (x, z)
+                record["still"] = 0.0
+                record["idle"] = 0.0
+                continue
+            record["still"] += step
+            order = orders.get(bot_id) or {}
+            if order.get("target_id") is not None:
+                record["idle"] = 0.0
+                continue
+            if record["still"] < ACTIVITY_STILL_SECONDS:
+                continue
+            goal = order.get("move_position")
+            kind = "parked"
+            if (isinstance(goal, dict) and
+                    math.hypot(_number(goal.get("x")) - x,
+                               _number(goal.get("z")) - z) >
+                    ACTIVITY_GOAL_REACHED_RADIUS):
+                kind = "stuck"
+            record[kind] += step
+            record["idle"] += step
+            if record["idle"] > record["longest"]:
+                record["longest"] = record["idle"]
+                record["longest_kind"] = kind
+                record["longest_mode"] = str(
+                    order.get("combat_mode") or "")
+                record["longest_x"] = x
+                record["longest_z"] = z
+
+    def activity_summary(self):
+        """Return the per-bot standing totals of this round, dead bots too."""
+        result = {}
+        for bot_id, record in self._activity.items():
+            result[bot_id] = {
+                "lived": round(record["lived"], 1),
+                "stuck": round(record["stuck"], 1),
+                "parked": round(record["parked"], 1),
+                "longest": round(record["longest"], 1),
+                "longest_kind": record["longest_kind"],
+                "longest_mode": record["longest_mode"],
+                "longest_x": round(record["longest_x"], 1),
+                "longest_z": round(record["longest_z"], 1),
+            }
+        return result
 
     def debug_summary(self, now):
         """Return low-volume evidence for contact -> order diagnostics."""
@@ -970,6 +1063,9 @@ class BotPlanner(object):
             if bot_id not in live_bots:
                 del self._artillery_anchors[bot_id]
         self._convoy_gaps.intersection_update(live_bots)
+        for bot_id in list(self._route_redeployments):
+            if bot_id not in live_bots:
+                del self._route_redeployments[bot_id]
         for states in (self._fire_halts, self._support_states):
             for bot_id in list(states):
                 if bot_id not in live_bots:
@@ -2634,6 +2730,87 @@ class BotPlanner(object):
                 best_key = key
                 best = route_id
         return best
+
+    @staticmethod
+    def _holding_route(route, team_axis):
+        """Return whether a route ends beside its own base.
+
+        A through route ends at the enemy flag. A local route such as
+        Himmelsdorf's rear guard ends nearer its own flag, and a vehicle that
+        reaches that end parks there for the rest of the round.
+        """
+        waypoints = route.get("waypoints") if isinstance(route, dict) else None
+        if team_axis is None or not isinstance(waypoints, list) or not waypoints:
+            return False
+        own, enemy = team_axis
+        end = _point(waypoints[-1])
+        return (math.hypot(end["x"] - own["x"], end["z"] - own["z"]) <
+                math.hypot(end["x"] - enemy["x"], end["z"] - enemy["z"]))
+
+    def _redeploy_holding_routes(self, bots, team_axis):
+        """Send a vehicle that cannot use a holding route to a fighting one.
+
+        Route capacity is a hard gate when the worker assigns routes, so the
+        last vehicle of a full team lands on the holding route whatever its
+        class. A tank destroyer or SPG can still fight from there; any other
+        vehicle would spend the round parked beside its own base. Its route is
+        replaced at intake, so every later route decision sees it as an
+        ordinary member of the fighting route.
+        """
+        fighting = {}
+        misplaced = []
+        for bot in bots:
+            route = bot["route"]
+            if not self._holding_route(route, team_axis):
+                self._route_redeployments.pop(bot["id"], None)
+                route_id = str(route.get("id") or "")
+                if route_id and route.get("waypoints"):
+                    fighting.setdefault(route_id, route)
+                continue
+            class_tag = str(bot.get("profile", {}).get("class_tag") or "")
+            if class_tag in HOLDING_ROUTE_CLASSES:
+                self._route_redeployments.pop(bot["id"], None)
+                continue
+            misplaced.append(bot)
+        if not misplaced:
+            return
+        # A route survives here even after its last original member has died.
+        for bot in misplaced:
+            route = self._route_redeployments.get(bot["id"])
+            if isinstance(route, dict):
+                fighting.setdefault(str(route.get("id") or ""), route)
+        if not fighting:
+            return
+        counts = dict((route_id, 0) for route_id in fighting)
+        for bot in bots:
+            if str(bot.get("profile", {}).get("class_tag") or "") == "SPG":
+                continue
+            route = self._route_redeployments.get(bot["id"], bot["route"])
+            route_id = str(route.get("id") or "")
+            if route_id in counts and fighting[route_id] == route:
+                counts[route_id] += 1
+        for bot in misplaced:
+            route = self._route_redeployments.get(bot["id"])
+            if not isinstance(route, dict):
+                roles = bot.get("profile", {}).get("roles") or {}
+
+                def key(route_id):
+                    record = fighting[route_id]
+                    capacity = max(1, _integer(record.get("capacity"), 1))
+                    weights = record.get("role_weights")
+                    affinity = 0.0
+                    if isinstance(weights, dict):
+                        affinity = sum(
+                            _number(value) * _number(weights.get(name))
+                            for name, value in roles.items())
+                    return (counts[route_id] / float(capacity),
+                            -affinity, route_id)
+
+                route_id = min(fighting, key=key)
+                route = fighting[route_id]
+                self._route_redeployments[bot["id"]] = route
+                counts[route_id] += 1
+            bot["route"] = route
 
     def _rebalance_routes(self, team, bots, contacts, now,
                           protected_ids=()):

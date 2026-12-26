@@ -10042,6 +10042,46 @@ class BattleState:
             })
         return rows
 
+    def _log_bot_battle_report(self):
+        """Log one line per bot: what it achieved and how long it stood idle.
+
+        This is tuning evidence only. A failure here is contained, so the
+        report can never keep a finished battle from being announced.
+        """
+        try:
+            summary = getattr(self.bot_planner, "activity_summary", None)
+            activity = summary() if summary is not None else {}
+            for entry in sorted(self.bot_manifest,
+                                key=lambda value: int(value["id"])):
+                bot_id = int(entry["id"])
+                state = self.bot_states.get(bot_id, entry)
+                statistics = self._receipt_statistics(
+                    self.vehicle_statistics.get(("bot", bot_id), {}))
+                profile = entry.get("profile")
+                profile = profile if isinstance(profile, dict) else {}
+                stood = activity.get(bot_id, {})
+                _server_log(
+                    "BOT REPORT round=%d id=%d team=%d vehicle=%s class=%s "
+                    "alive=%s damage=%d kills=%d shots=%d hits=%d "
+                    "received=%d lived=%.0f stuck=%.0f parked=%.0f "
+                    "longest=%.0f longest_kind=%s longest_mode=%s "
+                    "longest_at=(%.0f,%.0f)" % (
+                        int(self.round_id), bot_id, int(entry.get("team", 0)),
+                        entry.get("vehicle"), profile.get("class_tag"),
+                        bool(state.get(
+                            "alive", int(state.get("health", 0)) > 0)),
+                        statistics["damage"], statistics["kills"],
+                        statistics["shots"], statistics["direct_hits"],
+                        statistics["damage_received"],
+                        stood.get("lived", 0.0), stood.get("stuck", 0.0),
+                        stood.get("parked", 0.0), stood.get("longest", 0.0),
+                        stood.get("longest_kind") or "none",
+                        stood.get("longest_mode") or "none",
+                        stood.get("longest_x", 0.0),
+                        stood.get("longest_z", 0.0)))
+        except Exception as error:
+            _server_log("BOT REPORT failed: %r" % (error,))
+
     def _finish_battle(self, winner, reason, base_team=0,
                        record_receipts=True):
         """Durably store and announce a terminal result exactly once."""
@@ -10171,6 +10211,7 @@ class BattleState:
                 return False
             self.result_receipts = next_receipts
         self.battle_result = result
+        self._log_bot_battle_report()
         self.result_reset_tick = self.tick + max(
             1, int(round(RESULT_RESET_SECONDS * TICK_HZ)))
         for player in self.players.values():
@@ -13478,7 +13519,8 @@ class BattleState:
                      for p in self.players.values()
                      if p.connected and p.participating],
                     time.monotonic(), self._bot_defense_context(),
-                    team_orders=team_orders)
+                    team_orders=team_orders,
+                    live=self._combat_accepting())
                 self._next_bot_planner_tick = (
                     self.tick + BOT_PLANNER_INTERVAL_TICKS)
             # Freeze the one current clock sample shared by this tick's durable

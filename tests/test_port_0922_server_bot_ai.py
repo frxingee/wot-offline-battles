@@ -3840,6 +3840,196 @@ class BotSituationalRoundFourTests(unittest.TestCase):
         self.assertEqual('route', outnumbered['combat_mode'])
         self.assertFalse(outnumbered['fire_allowed'])
 
+    def _holding_map(self):
+        left = _route('left', [
+            (0, 0, False), (-100, 100, False), (0, 500, False),
+        ], capacity=2, role_weights={'brawler': 1.0})
+        right = _route('right', [
+            (0, 0, False), (100, 100, False), (0, 500, False),
+        ], capacity=2, role_weights={'scout': 1.0})
+        rear = _route('rear', [
+            (0, 0, False), (-40, -15, False), (-80, -30, True),
+        ], capacity=2, role_weights={'artillery': 1.0})
+        enemy = _route('enemy', [
+            (0, 500, False), (0, 250, False), (0, 0, False),
+        ], capacity=6)
+        return left, right, rear, enemy
+
+    @staticmethod
+    def _route_ids(planner, manifest, now=1.0, dead=()):
+        states = [dict(_state(bot['id'], bot['team'], 0,
+                              0 if bot['team'] == 1 else 500),
+                       alive=bot['id'] not in dead)
+                  for bot in manifest]
+        orders = planner.build_orders(manifest, states, [], now)['orders']
+        return dict((order['id'], order['route_id']) for order in orders)
+
+    def test_vehicle_that_cannot_hold_leaves_the_rear_route(self):
+        left, right, rear, enemy = self._holding_map()
+        manifest = [
+            _bot(11, 1, 0, left, 'heavyTank', {'brawler': 1.0}),
+            _bot(12, 1, 1, left, 'heavyTank', {'brawler': 1.0}),
+            _bot(13, 1, 2, right, 'mediumTank', {'support': 1.0}),
+            _bot(14, 1, 3, rear, 'lightTank', {'scout': 1.0}),
+            _bot(15, 1, 4, rear, 'AT-SPG', {'sniper': 1.0}),
+            _bot(16, 1, 5, rear, 'SPG', {'artillery': 1.0}),
+            _bot(21, 2, 0, enemy, 'heavyTank', {'brawler': 1.0}),
+        ]
+        planner = BotPlanner()
+        routes = self._route_ids(planner, manifest)
+        # The light tank joins the emptier fighting route; the tank destroyer
+        # and the SPG can fight from the rear and stay.
+        self.assertEqual('right', routes[14])
+        self.assertEqual('rear', routes[15])
+        self.assertEqual('rear', routes[16])
+        self.assertEqual('left', routes[11])
+        self.assertEqual('rear', manifest[3]['route']['id'])
+
+        # The move outlives every original member of the route it joined.
+        routes = self._route_ids(planner, manifest, 2.0, dead=(13,))
+        self.assertEqual('right', routes[14])
+        self.assertNotIn(13, routes)
+
+    def test_misplaced_vehicles_spread_over_the_fighting_routes(self):
+        left, right, rear, enemy = self._holding_map()
+        manifest = [
+            _bot(11, 1, 0, left, 'heavyTank', {'brawler': 1.0}),
+            _bot(13, 1, 1, right, 'mediumTank', {'support': 1.0}),
+            _bot(14, 1, 2, rear, 'mediumTank', {'brawler': 1.0}),
+            _bot(15, 1, 3, rear, 'lightTank', {'scout': 1.0}),
+            _bot(21, 2, 0, enemy, 'heavyTank', {'brawler': 1.0}),
+        ]
+        routes = self._route_ids(BotPlanner(), manifest)
+        # Equal crowding is settled by the role the route was authored for.
+        self.assertEqual('left', routes[14])
+        self.assertEqual('right', routes[15])
+
+    def test_through_routes_are_never_treated_as_holding(self):
+        left, right, unused_rear, enemy = self._holding_map()
+        manifest = [
+            _bot(11, 1, 0, left, 'lightTank', {'scout': 1.0}),
+            _bot(13, 1, 1, right, 'lightTank', {'scout': 1.0}),
+            _bot(21, 2, 0, enemy, 'lightTank', {'scout': 1.0}),
+        ]
+        planner = BotPlanner()
+        routes = self._route_ids(planner, manifest)
+        self.assertEqual({11: 'left', 13: 'right', 21: 'enemy'}, routes)
+        self.assertEqual({}, planner._route_redeployments)
+
+    def _standing_bot(self, planner, seconds, order, x=0.0, moving=False):
+        planner._last_orders = {'orders': [dict(order, id=11)]}
+        steps = int(seconds * 3)
+        for step in range(steps + 1):
+            position = x + (step * 3.0 if moving else 0.0)
+            planner._activity_frame = ((11, position, 0.0),)
+            planner.record_activity(100.0 + step / 3.0)
+        return planner.activity_summary()[11]
+
+    def test_activity_separates_stuck_parked_fighting_and_driving(self):
+        far = {'x': 0.0, 'y': 0.0, 'z': 200.0}
+        here = {'x': 0.0, 'y': 0.0, 'z': 2.0}
+        cases = (
+            ('stuck', dict(combat_mode='route', target_id=None,
+                           move_position=far), False),
+            ('parked', dict(combat_mode='route', target_id=None,
+                            move_position=here), False),
+            ('fighting', dict(combat_mode='engage', target_id=2,
+                              move_position=far), False),
+            ('driving', dict(combat_mode='route', target_id=None,
+                             move_position=far), True),
+        )
+        for name, order, moving in cases:
+            with self.subTest(name=name):
+                row = self._standing_bot(BotPlanner(), 30.0, order,
+                                         moving=moving)
+                self.assertAlmostEqual(30.0, row['lived'], delta=0.5)
+                for kind in ('stuck', 'parked'):
+                    if kind == name:
+                        # The first seconds of a stop are not counted.
+                        self.assertAlmostEqual(27.0, row[kind], delta=0.7)
+                        self.assertEqual(kind, row['longest_kind'])
+                        self.assertEqual('route', row['longest_mode'])
+                        self.assertAlmostEqual(row[kind], row['longest'])
+                    else:
+                        self.assertEqual(0.0, row[kind])
+
+    def test_activity_survives_death_and_a_late_pass_is_not_overcounted(self):
+        planner = BotPlanner()
+        order = dict(combat_mode='route', target_id=None,
+                     move_position={'x': 0.0, 'y': 0.0, 'z': 200.0})
+        planner._last_orders = {'orders': [dict(order, id=11)]}
+        planner._activity_frame = ((11, 0.0, 0.0),)
+        planner.record_activity(10.0)
+        planner.record_activity(70.0)
+        self.assertEqual(1.0, planner.activity_summary()[11]['lived'])
+        # A dead bot leaves the frame but keeps its record until the reset.
+        planner._activity_frame = ()
+        planner.record_activity(71.0)
+        self.assertIn(11, planner.activity_summary())
+        planner.reset(2)
+        self.assertEqual({}, planner.activity_summary())
+
+    def test_live_planner_pass_records_activity_only_when_asked(self):
+        route = self._route()
+        manifest = [_bot(11, 1, 0, route, 'mediumTank', {'support': 1.0})]
+        states = [_state(11, 1, 0, 0)]
+        planner = BotPlanner()
+        planner.build_orders(manifest, states, [], 1.0)
+        self.assertEqual({}, planner.activity_summary())
+        planner.build_orders(manifest, states, [], 2.0, live=True)
+        self.assertIn(11, planner.activity_summary())
+
+    def test_finished_battle_logs_one_report_line_per_bot(self):
+        import lan_battle_server as server_module
+        from unittest import mock
+        state = BattleState(map_name='01_karelia')
+        state.client_build = CLIENT_BUILD_0922
+        state.round_id = 3
+        route = self._route()
+        manifest = [_bot(11, 1, 0, route, 'mediumTank', {'support': 1.0}),
+                    _bot(12, 2, 0, route, 'lightTank', {'scout': 1.0})]
+        for entry, vehicle in zip(manifest, ('ussr:R23_T-43',
+                                             'germany:G113_SP_I_C')):
+            entry['vehicle'] = vehicle
+            entry['name'] = 'bot'
+        state.bot_manifest = manifest
+        state.bot_states = {11: _state(11, 1, 0, 0),
+                            12: dict(_state(12, 2, 0, 500), alive=False,
+                                     health=0)}
+        row = state._statistics_row('bot', 11)
+        row['damage_dealt'] = 900
+        row['kills'] = 1
+        state.bot_planner._activity = {12: {
+            'lived': 200.0, 'stuck': 4.0, 'parked': 180.0, 'longest': 180.0,
+            'longest_kind': 'parked', 'longest_mode': 'route',
+            'longest_x': 46.0, 'longest_z': 270.0}}
+        with mock.patch.object(server_module, '_server_log') as log:
+            self.assertTrue(state._finish_battle(
+                1, 'team_eliminated', record_receipts=False))
+        lines = [call.args[0] for call in log.call_args_list
+                 if call.args[0].startswith('BOT REPORT')]
+        self.assertEqual(2, len(lines))
+        self.assertIn('round=3 id=11 team=1 vehicle=ussr:R23_T-43 '
+                      'class=mediumTank alive=True damage=900 kills=1',
+                      lines[0])
+        self.assertIn('id=12 team=2', lines[1])
+        self.assertIn('alive=False', lines[1])
+        self.assertIn('lived=200 stuck=4 parked=180 longest=180 '
+                      'longest_kind=parked longest_mode=route '
+                      'longest_at=(46,270)', lines[1])
+
+        # A broken report must never keep the result from being announced.
+        state = BattleState(map_name='01_karelia')
+        state.bot_manifest = manifest
+        state.bot_planner.activity_summary = mock.Mock(
+            side_effect=RuntimeError('boom'))
+        with mock.patch.object(server_module, '_server_log') as log:
+            self.assertTrue(state._finish_battle(
+                1, 'team_eliminated', record_receipts=False))
+        self.assertIsNotNone(state.battle_result)
+        self.assertTrue(any('BOT REPORT failed' in call.args[0]
+                            for call in log.call_args_list))
+
 
 if __name__ == '__main__':
     unittest.main()
