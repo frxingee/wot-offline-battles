@@ -3783,6 +3783,53 @@ class BotSituationalRoundFourTests(unittest.TestCase):
         self.assertEqual('route', mode(12.0))
         self.assertEqual('support_join', mode(15.5))
 
+    def _support_orders(self, planner, states, now):
+        manifest = [self._line_bot(11, 0), self._line_bot(12, 1)]
+        players = [{'id': 2, 'team': 2, 'alive': True}]
+        planner.report_contacts(
+            [_contact(2, 0, 150, [11])],
+            planner.known_targets(states, players), now)
+        return next(
+            order for order in planner.build_orders(
+                manifest, states, players, now)['orders']
+            if order['id'] == 12)
+
+    def test_supporter_is_not_sent_to_a_distant_shooter(self):
+        # Within reach of the contact, but the only shooter is far away.
+        states = [_weapon_state(_state(11, 1, -120, 0)),
+                  _weapon_state(_state(12, 1, 60, 40))]
+        order = self._support_orders(BotPlanner(), states, 1.0)
+        self.assertEqual('route', order['combat_mode'])
+
+    def test_supporter_keeps_its_place_while_the_shooter_shifts(self):
+        planner = BotPlanner()
+        shooter = _weapon_state(_state(11, 1, 0, 0))
+        states = [shooter, _weapon_state(_state(12, 1, 60, -40))]
+        first = self._support_orders(planner, states, 1.0)
+        shooter['x'] = 10.0
+        second = self._support_orders(planner, states, 1.4)
+        self.assertEqual('support_join', second['combat_mode'])
+        self.assertEqual(first['move_position'], second['move_position'])
+        shooter['x'] = 40.0
+        shooter['z'] = 30.0
+        third = self._support_orders(planner, states, 1.8)
+        self.assertEqual('support_join', third['combat_mode'])
+        self.assertNotEqual(first['move_position'], third['move_position'])
+
+    def test_supporter_gives_up_a_join_it_cannot_reach(self):
+        planner = BotPlanner()
+        states = [_weapon_state(_state(11, 1, 0, 0)),
+                  _weapon_state(_state(12, 1, 60, -40))]
+
+        def mode(now):
+            return self._support_orders(planner, states, now)['combat_mode']
+
+        self.assertEqual('support_join', mode(1.0))
+        self.assertEqual('support_join', mode(20.5))
+        self.assertEqual('route', mode(21.1))
+        self.assertEqual('route', mode(30.0))
+        self.assertEqual('support_join', mode(31.5))
+
     def test_damaged_or_outnumbered_supporter_stays_on_its_route(self):
         damaged = self._support_case(supporter_health=400)[12]
         self.assertEqual('route', damaged['combat_mode'])

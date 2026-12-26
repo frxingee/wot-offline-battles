@@ -88,6 +88,13 @@ SUPPORT_MIN_LOCAL_EDGE = -0.34
 # this long the supporter resumes its route and is not pulled back at once.
 SUPPORT_JOIN_PATIENCE_SECONDS = 4.0
 SUPPORT_JOIN_RETRY_SECONDS = 10.0
+# The shooter being joined must be a short drive away, the place beside it is
+# held while that shooter only shifts, and a join that has not been reached
+# in time is abandoned. Without these a distant or moving shooter re-aimed the
+# supporter's navigation on every pass and left it standing still.
+SUPPORT_ANCHOR_RADIUS = 90.0
+SUPPORT_JOIN_POINT_DRIFT = 24.0
+SUPPORT_JOIN_TRAVEL_SECONDS = 20.0
 # Tactical judgement inputs. All of these are product numbers for this
 # project; none of them is retail data.
 #
@@ -2941,6 +2948,11 @@ class BotPlanner(object):
                             _number(ally["state"].get("x")) - bx,
                             _number(ally["state"].get("z")) - bz),
                         ally["id"]))
+                    if math.hypot(
+                            _number(anchor["state"].get("x")) - bx,
+                            _number(anchor["state"].get("z")) - bz) > (
+                                SUPPORT_ANCHOR_RADIUS):
+                        continue
                     candidates.append(
                         (distance, bot["id"], key, contact, anchor))
         for unused_dist, bot_id, key, contact, anchor in sorted(
@@ -3727,21 +3739,45 @@ class BotPlanner(object):
                     self._local_edge(bot, focus, contacts, team_bots or ()) <
                     SUPPORT_MIN_LOCAL_EDGE):
                 join_point = None
+            if join_point is None:
+                if isinstance(support, dict):
+                    support["started_at"] = None
+                    support["point"] = None
+            else:
+                if not isinstance(support, dict):
+                    support = {"arrived_at": None, "retry_at": 0.0}
+                    self._support_states[bot["id"]] = support
+                held = support.get("point")
+                if (isinstance(held, dict) and math.hypot(
+                        held["x"] - join_point["x"],
+                        held["z"] - join_point["z"]) <=
+                        SUPPORT_JOIN_POINT_DRIFT):
+                    join_point = dict(held)
+                else:
+                    support["point"] = dict(join_point)
+                if support.get("started_at") is None:
+                    support["started_at"] = _number(now)
             arrived = bool(
                 join_point is not None and math.hypot(
                     join_point["x"] - bx,
                     join_point["z"] - bz) <= SUPPORT_JOIN_ARRIVAL_RADIUS)
             if join_point is not None:
-                if not isinstance(support, dict):
-                    support = {"arrived_at": None, "retry_at": 0.0}
-                    self._support_states[bot["id"]] = support
                 if not arrived:
                     support["arrived_at"] = None
+                    if (_number(now) - _number(support["started_at"]) >=
+                            SUPPORT_JOIN_TRAVEL_SECONDS):
+                        support["started_at"] = None
+                        support["point"] = None
+                        support["retry_at"] = (
+                            _number(now) + SUPPORT_JOIN_RETRY_SECONDS)
+                        join_point = None
                 elif support.get("arrived_at") is None:
                     support["arrived_at"] = _number(now)
                 elif (_number(now) - _number(support["arrived_at"]) >=
                       SUPPORT_JOIN_PATIENCE_SECONDS):
                     support["arrived_at"] = None
+                    support["started_at"] = None
+                    support["point"] = None
                     support["retry_at"] = (
                         _number(now) + SUPPORT_JOIN_RETRY_SECONDS)
                     join_point = None
